@@ -13,27 +13,40 @@
     <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
     <link rel="apple-touch-icon" sizes="180x180" href="./apple-touch-icon.png" />
     <link rel="manifest" href="./manifest.webmanifest" />
+    <link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin />
     <link
-      id="lxgw-webfont"
+      data-lxgw-webfont
       rel="stylesheet"
-      href="https://cdn.jsdelivr.net/npm/lxgw-wenkai-screen-webfont@1.7.0/style.min.css"
+      href="https://cdn.jsdelivr.net/npm/lxgw-wenkai-lite-webfont@1.7.0/lxgwwenkailite-regular.min.css"
+      media="print"
+    />
+    <link
+      data-lxgw-webfont
+      rel="stylesheet"
+      href="https://cdn.jsdelivr.net/npm/lxgw-wenkai-lite-webfont@1.7.0/lxgwwenkailite-bold.min.css"
       media="print"
     />
     <noscript>
       <link
         rel="stylesheet"
-        href="https://cdn.jsdelivr.net/npm/lxgw-wenkai-screen-webfont@1.7.0/style.min.css"
+        href="https://cdn.jsdelivr.net/npm/lxgw-wenkai-lite-webfont@1.7.0/lxgwwenkailite-regular.min.css"
+      />
+      <link
+        rel="stylesheet"
+        href="https://cdn.jsdelivr.net/npm/lxgw-wenkai-lite-webfont@1.7.0/lxgwwenkailite-bold.min.css"
       />
     </noscript>
     <title>RISC-V 指令集手册</title>
     <script data-cfasync="false">
       // Apply the saved theme before first paint to avoid a light/dark flash,
-      // and promote the async webfont stylesheet without inline `onload=`.
+      // and promote the async webfont stylesheets without inline `onload=`.
       try {
-        var wf = document.getElementById("lxgw-webfont");
-        if (wf) {
-          if (wf.sheet) wf.media = "all";
-          else wf.addEventListener("load", function () { wf.media = "all"; });
+        var wfs = document.querySelectorAll("link[data-lxgw-webfont]");
+        for (var i = 0; i < wfs.length; i++) {
+          (function (wf) {
+            if (wf.sheet) wf.media = "all";
+            else wf.addEventListener("load", function () { wf.media = "all"; });
+          })(wfs[i]);
         }
         var s = JSON.parse(localStorage.getItem("riscv-cn:reader-settings:v1") || "{}");
         var dark = s.theme === "dark" || ((!s.theme || s.theme === "system") && matchMedia("(prefers-color-scheme: dark)").matches);

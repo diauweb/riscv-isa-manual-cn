@@ -174,6 +174,15 @@ describe("PWA manifest, icons, and bundle precache filtering", () => {
     const html = readFileSync(join(viewerDir, "index.html"), "utf8");
     expect(html).toContain('rel="manifest" href="./manifest.webmanifest"');
     expect(html).toContain('rel="apple-touch-icon" sizes="180x180" href="./apple-touch-icon.png"');
+    expect(html).toContain("lxgw-wenkai-lite-webfont@1.7.0/lxgwwenkailite-regular.min.css");
+    expect(html).toContain("lxgw-wenkai-lite-webfont@1.7.0/lxgwwenkailite-bold.min.css");
+    expect(html).not.toContain("lxgw-wenkai-screen-webfont");
+
+    const css = readFileSync(join(viewerDir, "src", "index.css"), "utf8");
+    expect(css).toContain('"LXGW WenKai Lite"');
+    expect(css).toContain('"LxgwWenKai-Lite"');
+    expect(css).not.toContain("Kaiti SC");
+    expect(css).not.toContain("LXGW WenKai Screen");
 
     const manifestPath = join(publicDir, "manifest.webmanifest");
     expect(existsSync(manifestPath)).toBe(true);
@@ -291,6 +300,12 @@ describe("Service Worker offline & deployment cache semantics", () => {
             headers: { "Content-Type": "application/json" },
           });
         }
+        if (req.url.startsWith("https://cdn.jsdelivr.net/npm/lxgw-wenkai-lite-webfont@1.7.0/")) {
+          return new Response("woff2-bytes", {
+            status: 200,
+            headers: { "Content-Type": "font/woff2" },
+          });
+        }
         return new Response("Not found", { status: 404 });
       },
     });
@@ -337,7 +352,17 @@ describe("Service Worker offline & deployment cache semantics", () => {
     expect(await dataCache.match("https://example.com/manual/data/search.json?v=v1")).toBeUndefined();
     expect(await dataCache.match("https://example.com/manual/data/search.json?v=v2")).toBeDefined();
 
-    // 5. Go completely offline: navigation, index.json, pack, and search.json all succeed!
+    // 4b. LXGW WenKai Lite webfont assets are cached cache-first in FONT_CACHE_NAME
+    const fontUrl =
+      "https://cdn.jsdelivr.net/npm/lxgw-wenkai-lite-webfont@1.7.0/files/lxgwwenkailite-regular-subset-119.woff2";
+    const fontRes1 = await sw.dispatchFetch(fontUrl);
+    expect(await fontRes1?.text()).toBe("woff2-bytes");
+    const hitsBeforeSecondFont = networkHits.length;
+    const fontRes2 = await sw.dispatchFetch(fontUrl);
+    expect(await fontRes2?.text()).toBe("woff2-bytes");
+    expect(networkHits.length).toBe(hitsBeforeSecondFont);
+
+    // 5. Go completely offline: navigation, index.json, pack, search.json, and webfont all succeed!
     online = false;
     const navOffline = await sw.dispatchFetch("https://example.com/manual/", { mode: "navigate" });
     expect(await navOffline?.text()).toContain("<title>App</title>");
@@ -350,6 +375,9 @@ describe("Service Worker offline & deployment cache semantics", () => {
 
     const searchOffline = await sw.dispatchFetch("https://example.com/manual/data/search.json?v=v2");
     expect(await searchOffline?.json()).toEqual([{ v: "v2" }]);
+
+    const fontOffline = await sw.dispatchFetch(fontUrl);
+    expect(await fontOffline?.text()).toBe("woff2-bytes");
   });
 });
 
@@ -377,7 +405,10 @@ describe("offline cache inspection, per-snapshot pruning, and clearing", () => {
     const shellCache = await storage.open("riscv-cn-shell-keep");
 
     await shellCache.put("https://example.com/manual/", new Response("<html></html>"));
-    await fontCache.put("https://cdn.jsdelivr.net/npm/lxgw-wenkai-screen-webfont@1.7.0/font.woff2", new Response("fontdata"));
+    await fontCache.put(
+      "https://cdn.jsdelivr.net/npm/lxgw-wenkai-lite-webfont@1.7.0/files/lxgwwenkailite-regular-subset-119.woff2",
+      new Response("fontdata"),
+    );
 
     // Only index.json seeded -> treated as empty user cache (0 B, hasContent=false)
     await dataCache.put("https://example.com/manual/data/index.json", new Response('{"ok":1}'));

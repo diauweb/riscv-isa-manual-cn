@@ -130,6 +130,15 @@ self.addEventListener("activate", (event) => {
           .filter((k) => k.startsWith("riscv-cn-shell-") && k !== SHELL_CACHE)
           .map((k) => caches.delete(k)),
       );
+      if (keys.includes(FONT_CACHE)) {
+        const fontCache = await caches.open(FONT_CACHE);
+        const fontReqs = await fontCache.keys();
+        await Promise.all(
+          fontReqs
+            .filter((req) => !req.url.includes("/lxgw-wenkai-lite-webfont@"))
+            .map((req) => fontCache.delete(req)),
+        );
+      }
       await self.clients.claim();
     })(),
   );
@@ -287,7 +296,7 @@ self.addEventListener("fetch", (event) => {
 
   if (
     url.hostname === "cdn.jsdelivr.net" &&
-    url.pathname.includes("/lxgw-wenkai-screen-webfont@")
+    url.pathname.includes("/lxgw-wenkai-lite-webfont@")
   ) {
     event.respondWith(handleWebfontFetch(request, url));
   }

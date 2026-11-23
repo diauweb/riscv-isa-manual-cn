@@ -14,10 +14,8 @@
   --font-mono: "JetBrains Mono", "Fira Code", ui-monospace, SFMono-Regular,
     Menlo, Consolas, "Liberation Mono", monospace;
   --font-kai: "Inter", "Segoe UI", "Helvetica Neue", "Roboto", "Noto Sans",
-    "Liberation Sans", "DejaVu Sans", Arial, "Kaiti SC", "STKaiti", "BiauKai",
-    "KaiTi", "KaiTi_GB2312", "DFKai-SB", "AR PL UKai CN", "TW-Kai", "FandolKai",
-    "LXGW WenKai Screen", "LXGW WenKai", "Songti SC", "SimSun",
-    "Noto Serif CJK SC", serif;
+    "Liberation Sans", "DejaVu Sans", Arial, "LXGW WenKai Lite",
+    "LxgwWenKai-Lite", "Songti SC", "SimSun", "Noto Serif CJK SC", serif;
 
   --bg: #fbfbfa;
   --bg-subtle: #f2f2ef;
@@ -693,7 +691,9 @@ html[data-font-size="lg"] {
 .doc-prose :lang(zh-CN) em,
 .doc-prose em:lang(zh-CN),
 .doc-heading :lang(zh-CN) em,
-.doc-heading em:lang(zh-CN) {
+.doc-heading em:lang(zh-CN),
+.doc-untranslated-empty,
+.italic:lang(zh-CN) {
   font-family: var(--font-kai);
   font-style: italic;
   font-synthesis: weight;
