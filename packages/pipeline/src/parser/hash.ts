@@ -3,6 +3,23 @@ import type { BlockKind } from "@riscv-cn/schema";
 
 const HASH_ANCHOR_LINE_RE = /^\[#([^\],\s]+)(?:\s*,[^\]]*)?\]$/;
 const BRACKET_ANCHOR_LINE_RE = /^\[\[([^\],\s]+)(?:\s*,[^\]]*)?\]\]$/;
+const OUTER_BOOK_TITLE_QUOTES_RE = /^《([^》]+)》$/;
+
+/**
+ * Returns true when the entire text is wrapped in a single pair of Chinese book-title quotes (`《...》`).
+ */
+export function hasOuterBookTitleQuotes(text: string): boolean {
+  return OUTER_BOOK_TITLE_QUOTES_RE.test(text.trim());
+}
+
+/**
+ * Strip a single outer pair of Chinese book-title quotes (`《...》`) wrapping an entire heading.
+ */
+export function stripOuterBookTitleQuotes(text: string): string {
+  const trimmed = text.trim();
+  const match = OUTER_BOOK_TITLE_QUOTES_RE.exec(trimmed);
+  return match ? match[1].trim() : trimmed;
+}
 
 /**
  * Extract an anchor ID from a standalone AsciiDoc block-anchor line

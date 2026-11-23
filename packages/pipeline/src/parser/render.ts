@@ -1,6 +1,9 @@
 import Asciidoctor from "@asciidoctor/core";
 import bytefield from "bytefield-svg";
-import { decode as decodeHtmlEntities, encode as encodeHtmlEntities } from "he";
+import {
+  decode as decodeHtmlEntities,
+  escape as escapeHtml,
+} from "he";
 import JSON5 from "json5";
 import katex from "katex";
 import { NodeType, parse, TextNode, type HTMLElement as ParsedHtmlElement } from "node-html-parser";
@@ -25,7 +28,12 @@ import themeGithubDarkDefault from "shiki/themes/github-dark-default.mjs";
 import themeGithubLightDefault from "shiki/themes/github-light-default.mjs";
 import wavedrom from "wavedrom";
 import type { BlockKind, VolumeId } from "@riscv-cn/schema";
-import { expandRiscvMacrosForHtml, formatRiscvExtensionName } from "./macros.ts";
+import {
+  formatRiscvCsrText,
+  formatRiscvExtensionName,
+  formatRiscvInsnText,
+  normalizeInsnAnchorSlug,
+} from "./macros.ts";
 
 export interface XrefTargetInfo {
   anchor_id: string;
@@ -43,8 +51,19 @@ export interface XrefTargetInfo {
 const asciidoctor = Asciidoctor();
 asciidoctor.LoggerManager.setLogger(asciidoctor.NullLogger.create());
 
+/** Parse an HTML fragment with script/style/noscript treated as raw text blocks. */
+export function parseHtmlFragment(html: string): ParsedHtmlElement {
+  return parse(html, {
+    blockTextElements: {
+      script: true,
+      noscript: true,
+      style: true,
+    },
+  });
+}
+
 function renderFallbackCode(raw: string): string {
-  return `<pre class="diagram-fallback"><code>${encodeHtmlEntities(raw)}</code></pre>`;
+  return `<pre class="diagram-fallback"><code>${escapeHtml(raw)}</code></pre>`;
 }
 
 function renderWaveDrom(body: string, title?: string): string {
@@ -63,7 +82,7 @@ function renderWaveDrom(body: string, title?: string): string {
       return renderFallbackCode(body);
     }
     const caption = title
-      ? `<div class="title">${encodeHtmlEntities(title)}</div>`
+      ? `<div class="title">${escapeHtml(title)}</div>`
       : "";
     return `<div class="diagram-svg">${caption}${svg}</div>`;
   } catch {
@@ -79,7 +98,7 @@ function renderBytefield(body: string, title?: string): string {
     }
     const svg = rawSvg.replace(/^<\?xml[^?]*\?>\s*/i, "");
     const caption = title
-      ? `<div class="title">${encodeHtmlEntities(title)}</div>`
+      ? `<div class="title">${escapeHtml(title)}</div>`
       : "";
     return `<div class="diagram-svg">${caption}${svg}</div>`;
   } catch {
@@ -87,45 +106,87 @@ function renderBytefield(body: string, title?: string): string {
   }
 }
 
+type RiscvMacroKind = "extlink" | "ext" | "insnlink" | "insn" | "inst" | "csr" | "qty";
+
+function renderRiscvMacroHtml(macro: RiscvMacroKind, rawTarget: string, rawAttr: string): string | null {
+  switch (macro) {
+    case "insn":
+    case "inst": {
+      if (!rawTarget && !rawAttr) return null;
+      return `<code>${escapeHtml(formatRiscvInsnText(rawTarget, rawAttr))}</code>`;
+    }
+    case "insnlink": {
+      if (!rawTarget) return null;
+      const label = rawAttr.trim() || formatRiscvInsnText(rawTarget, "");
+      const slug = normalizeInsnAnchorSlug(rawTarget);
+      return `<a class="rv-insnlink" data-rv-insnlink="${escapeHtml(rawTarget.trim())}" href="#insns-${escapeHtml(slug)}"><code>${escapeHtml(label)}</code></a>`;
+    }
+    case "csr": {
+      const text = formatRiscvCsrText(rawTarget, rawAttr);
+      return text ? `<code>${escapeHtml(text)}</code>` : null;
+    }
+    case "ext": {
+      if (!rawTarget) return null;
+      const label = rawAttr.trim() || formatRiscvExtensionName(rawTarget);
+      return `<span class="rv-ext">${escapeHtml(label)}</span>`;
+    }
+    case "extlink": {
+      if (!rawTarget) return null;
+      const label = rawAttr.trim() || formatRiscvExtensionName(rawTarget);
+      const cleanTarget = rawTarget.trim();
+      return `<a class="rv-extlink" data-rv-extlink="${escapeHtml(cleanTarget)}" href="#${escapeHtml(cleanTarget.toLowerCase())}">${escapeHtml(label)}</a>`;
+    }
+    case "qty": {
+      const num = rawTarget.trim();
+      const unit = rawAttr.trim();
+      return num && unit ? `<span class="rv-qty">${escapeHtml(num)}&#160;${escapeHtml(unit)}</span>` : null;
+    }
+  }
+}
+
+interface InlinePassCapable {
+  createInlinePass(parent: unknown, text: string): never;
+  createInline(parent: unknown, ctx: string, text: string, opts: Record<string, unknown>): never;
+}
+
 function createDiagramRegistry() {
   const registry = asciidoctor.Extensions.create();
   const makePass = (
-    processor: unknown,
+    processor: {
+      createPassBlock(parent: unknown, html: string, attrs: Record<string, unknown>): never;
+    },
     parent: unknown,
     html: string,
     attrs: Record<string, unknown>,
-  ) =>
-    (
-      processor as {
-        createPassBlock(p: unknown, h: string, a: Record<string, unknown>): never;
-      }
-    ).createPassBlock(parent, html, attrs);
+  ) => processor.createPassBlock(parent, html, attrs);
 
   registry.block("wavedrom", function () {
     this.onContext(["literal", "listing", "open", "pass"]);
     this.process((parent, reader, attrs) => {
       const body = reader.getLines().join("\n");
       const title = typeof attrs?.title === "string" ? attrs.title : undefined;
-      return makePass(this, parent, renderWaveDrom(body, title), attrs);
+      return makePass(this as unknown as Parameters<typeof makePass>[0], parent, renderWaveDrom(body, title), attrs);
     });
   });
+
   registry.block("bytefield", function () {
     this.onContext(["literal", "listing", "open", "pass"]);
     this.process((parent, reader, attrs) => {
       const body = reader.getLines().join("\n");
       const title = typeof attrs?.title === "string" ? attrs.title : undefined;
-      return makePass(this, parent, renderBytefield(body, title), attrs);
+      return makePass(this as unknown as Parameters<typeof makePass>[0], parent, renderBytefield(body, title), attrs);
     });
   });
-  registry.inlineMacro("cite", function () {
-    this.match(/cite:([a-z]*)\[([^\]]*)\]/);
+
+  return registry;
+}
+
+asciidoctor.Extensions.register(function () {
+  this.inlineMacro("cite", function () {
+    this.named("cite");
+    this.match(/\\?cite:([a-z]*)\[([^\]]*)\]/);
     this.process((parent, target, attrs) => {
-      const makeInline = (text: string) =>
-        (
-          this as unknown as {
-            createInline(p: unknown, ctx: string, t: string, o: Record<string, unknown>): never;
-          }
-        ).createInline(parent, "quoted", text, { type: "unquoted" });
+      const proc = this as unknown as InlinePassCapable;
       const mode = String(target || "").trim().toLowerCase();
       const rawPos = Array.isArray((attrs as { $positional?: unknown[] })?.$positional)
         ? ((attrs as { $positional: unknown[] }).$positional as string[])
@@ -135,22 +196,50 @@ function createDiagramRegistry() {
         .map((k) => k.trim())
         .filter((k) => k && !/^(?:pages?|pp?)=/i.test(k));
       if (keys.length === 0) {
-        return makeInline("");
+        return proc.createInline(parent, "quoted", "", { type: "unquoted" });
       }
       const links = keys.map((key) => {
-        const safe = encodeHtmlEntities(key);
-        const modeAttr = mode ? ` data-cite-mode="${encodeHtmlEntities(mode)}"` : "";
+        const safe = escapeHtml(key);
+        const modeAttr = mode ? ` data-cite-mode="${escapeHtml(mode)}"` : "";
         return `<a class="cite-ref" href="#bib-${safe}" data-cite-key="${safe}"${modeAttr}>${safe}</a>`;
       });
       const inlineHtml =
         mode === "t" || mode === "author" || mode === "year" || mode === "alt"
           ? links.join(", ")
           : `[${links.join(", ")}]`;
-      return makeInline(inlineHtml);
+      return proc.createInlinePass(parent, inlineHtml);
     });
   });
-  return registry;
-}
+
+  const riscvMacros: RiscvMacroKind[] = [
+    "extlink",
+    "ext",
+    "insnlink",
+    "insn",
+    "inst",
+    "csr",
+    "qty",
+  ];
+  for (const name of riscvMacros) {
+    this.inlineMacro(name, function () {
+      this.named(name);
+      this.parseContentAs("raw");
+      this.match(
+        new RegExp(`\\\\?(?<![A-Za-z0-9])(?<![A-Za-z0-9]_)${name}:([A-Za-z0-9_.*+:-]*)\\[([^\\]]*)\\]`),
+      );
+      this.process((parent, target, attrs) => {
+        const proc = this as unknown as InlinePassCapable;
+        const rawTarget = String(target ?? "");
+        const rawAttr = String((attrs as { text?: unknown } | undefined)?.text ?? "");
+        const html = renderRiscvMacroHtml(name, rawTarget, rawAttr);
+        if (html === null) {
+          return proc.createInlinePass(parent, escapeHtml(`${name}:${rawTarget}[${rawAttr}]`));
+        }
+        return proc.createInlinePass(parent, html);
+      });
+    });
+  }
+});
 
 const SHIKI_LANG_MAP: Record<string, string> = {
   adoc: "asciidoc",
@@ -290,7 +379,7 @@ function highlightCodeElement(codeEl: ParsedHtmlElement, shikiLang: string): voi
 
       if (tokStart > cursor) {
         const gapEnd = Math.min(tokStart, segEnd);
-        html += encodeHtmlEntities(fullCode.slice(cursor, gapEnd));
+        html += escapeHtml(fullCode.slice(cursor, gapEnd));
         cursor = gapEnd;
       }
 
@@ -299,7 +388,7 @@ function highlightCodeElement(codeEl: ParsedHtmlElement, shikiLang: string): voi
       if (sliceEnd > sliceStart) {
         const slice = fullCode.slice(sliceStart, sliceEnd);
         const style = slice.trim() ? formatShikiStyle(tok.htmlStyle) : "";
-        const escaped = encodeHtmlEntities(slice);
+        const escaped = escapeHtml(slice);
         html += style ? `<span style="${style}">${escaped}</span>` : escaped;
         cursor = sliceEnd;
       }
@@ -310,7 +399,7 @@ function highlightCodeElement(codeEl: ParsedHtmlElement, shikiLang: string): voi
     }
 
     if (cursor < segEnd) {
-      html += encodeHtmlEntities(fullCode.slice(cursor, segEnd));
+      html += escapeHtml(fullCode.slice(cursor, segEnd));
     }
 
     textNodes[i].rawText = html;
@@ -344,13 +433,7 @@ function hasCodeAncestor(node: TextNode): boolean {
 }
 
 function postProcessHtml(html: string): string {
-  const root = parse(html, {
-    blockTextElements: {
-      script: true,
-      noscript: true,
-      style: true,
-    },
-  });
+  const root = parseHtmlFragment(html);
   highlightCodeInHtml(root);
   const stack: Array<ParsedHtmlElement | TextNode> = [...root.childNodes] as Array<
     ParsedHtmlElement | TextNode
@@ -464,30 +547,15 @@ function formatXrefLabel(
 }
 
 /**
- * Compile-time cross-reference rewriter run per snapshot during `build-site`:
- * - Resolves `data-rv-extlink` & `data-rv-insnlink` macros against the snapshot symbol table
- *   (and unwraps missing ones so dead `#` / relative links never leak).
- * - Resolves AsciiDoc's fallback `<a href="#id">[id]</a>` cross-references into localized
- *   chapter/section/table labels (or marks bibliography citations with `.cite-ref`).
+ * Mutate a parsed HTML root in place to resolve snapshot cross-references and
+ * `data-rv-extlink` / `data-rv-insnlink` macros. Returns true if any node changed.
  */
-export function rewriteHtmlXrefs(
-  html: string,
+export function rewriteHtmlXrefsInRoot(
+  root: ParsedHtmlElement,
   lang: "en" | "zh",
   symbols: ReadonlyMap<string, XrefTargetInfo>,
-): string {
-  if (!html || !html.includes("<a")) {
-    return html;
-  }
-
+): boolean {
   const symbolsLower = getLowerSymbolMap(symbols);
-  const root = parse(html, {
-    blockTextElements: {
-      script: true,
-      noscript: true,
-      style: true,
-    },
-  });
-
   let mutated = false;
   const links = root.querySelectorAll("a");
 
@@ -577,18 +645,30 @@ export function rewriteHtmlXrefs(
 
     const label = formatXrefLabel(info, lang, targetId);
     a.setAttribute("class", existingClass ? `${existingClass} xref-resolved` : "xref-resolved");
-    a.set_content(escapeHtmlText(label));
+    a.set_content(escapeHtml(label));
   }
 
-  return mutated ? root.toString() : html;
+  return mutated;
 }
 
-function escapeHtmlText(text: string): string {
-  return text
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
+/**
+ * Compile-time cross-reference rewriter run per snapshot during `build-site`:
+ * - Resolves `data-rv-extlink` & `data-rv-insnlink` macros against the snapshot symbol table
+ *   (and unwraps missing ones so dead `#` / relative links never leak).
+ * - Resolves AsciiDoc's fallback `<a href="#id">[id]</a>` cross-references into localized
+ *   chapter/section/table labels (or marks bibliography citations with `.cite-ref`).
+ */
+export function rewriteHtmlXrefs(
+  html: string,
+  lang: "en" | "zh",
+  symbols: ReadonlyMap<string, XrefTargetInfo>,
+): string {
+  if (!html || !html.includes("<a")) {
+    return html;
+  }
+
+  const root = parseHtmlFragment(html);
+  return rewriteHtmlXrefsInRoot(root, lang, symbols) ? root.toString() : html;
 }
 
 /**
@@ -604,7 +684,7 @@ export function renderAdocFragment(adoc: string, kind: BlockKind): string {
     return renderWaveDrom(trimmed);
   }
 
-  let prepared = expandRiscvMacrosForHtml(trimmed);
+  let prepared = trimmed;
   if (kind === "heading") {
     const lines = prepared.split("\n");
     const lastIdx = lines.length - 1;
@@ -617,15 +697,12 @@ export function renderAdocFragment(adoc: string, kind: BlockKind): string {
   const needsDiagramRegistry =
     kind === "diagram" ||
     trimmed.includes("wavedrom") ||
-    trimmed.includes("bytefield") ||
-    trimmed.includes("cite:");
+    trimmed.includes("bytefield");
 
   const html = String(
     asciidoctor.convert(prepared, {
       safe: "secure",
-      ...(needsDiagramRegistry
-        ? { extension_registry: createDiagramRegistry() }
-        : {}),
+      ...(needsDiagramRegistry ? { extension_registry: createDiagramRegistry() } : {}),
       attributes: {
         stem: "latexmath",
         showtitle: "",
@@ -634,7 +711,7 @@ export function renderAdocFragment(adoc: string, kind: BlockKind): string {
   ).trim();
 
   if (kind === "heading") {
-    const root = parse(html);
+    const root = parseHtmlFragment(html);
     const heading = root.querySelector("h1, h2, h3, h4, h5, h6");
     if (heading) {
       return postProcessHtml(heading.outerHTML);

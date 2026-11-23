@@ -1,16 +1,18 @@
 export {
   normalizeAdocBlock,
   stripHeadingMarkers,
+  hasOuterBookTitleQuotes,
+  stripOuterBookTitleQuotes,
   computeUnitId,
   parseAnchorLine,
 } from "./hash.ts";
 export {
-  expandRiscvMacrosForHtml,
   expandRiscvMacrosPlain,
   extractRiscvMacroTokens,
   formatRiscvExtensionName,
   formatRiscvInsnText,
   formatRiscvCsrText,
+  splitVerbatimFences,
 } from "./macros.ts";
 export {
   FALLBACK_GLOBAL_CONFIG_ADOC,
@@ -20,8 +22,10 @@ export {
   parseRepositorySnapshot,
 } from "./asciidoc.ts";
 export {
+  parseHtmlFragment,
   renderAdocFragment,
   rewriteHtmlXrefs,
+  rewriteHtmlXrefsInRoot,
   type XrefTargetInfo,
 } from "./render.ts";
 export {

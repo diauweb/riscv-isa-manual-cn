@@ -3,12 +3,14 @@ import {
   copyFileSync,
   existsSync,
   mkdirSync,
-  readdirSync,
   readFileSync,
   writeFileSync,
 } from "node:fs";
 import { dirname, join, posix } from "node:path";
+import { decode as decodeHtmlEntities, escape as escapeHtml } from "he";
+import type { HTMLElement as ParsedHtmlElement } from "node-html-parser";
 import { parseBibtex, type BibEntry } from "./parser/bibtex.ts";
+import { parseHtmlFragment } from "./parser/render.ts";
 
 export const IMAGE_EXT_RE = /\.(?:png|svg|jpe?g|gif|webp|bmp|avif)$/i;
 
@@ -24,7 +26,6 @@ const GIT_IMAGE_PATHSPECS = [
 ];
 
 const EXTERNAL_OR_REWRITTEN_SRC_RE = /^(?:data:|https?:|\/\/|\/|\.?\/data\/assets\/)/i;
-const IMG_SRC_ATTR_RE = /(<img\b[^>]*?\bsrc=["'])([^"']+)(["'])/gi;
 
 /**
  * Upstream image resource manifest across synced snapshots.
@@ -396,22 +397,11 @@ export function buildResourceManifestFromGit(
 function walkFilesRecursive(rootDir: string, predicate: (relPath: string) => boolean): string[] {
   if (!existsSync(rootDir)) return [];
   const out: string[] = [];
-  const stack = [""];
-  while (stack.length > 0) {
-    const relDir = stack.pop()!;
-    const absDir = relDir ? join(rootDir, relDir) : rootDir;
-    let entries;
-    try {
-      entries = readdirSync(absDir, { withFileTypes: true });
-    } catch {
-      continue;
-    }
-    for (const entry of entries) {
-      if (entry.name === ".git" || entry.name === "node_modules") continue;
-      const relPath = relDir ? `${relDir}/${entry.name}` : entry.name;
-      if (entry.isDirectory()) stack.push(relPath);
-      else if (entry.isFile() && predicate(relPath)) out.push(relPath);
-    }
+  const glob = new Bun.Glob("**/*");
+  for (const rawRel of glob.scanSync({ cwd: rootDir, onlyFiles: true, dot: true })) {
+    const rel = rawRel.replace(/\\/g, "/");
+    if (/(?:^|\/)(?:\.git|node_modules)(?:\/|$)/.test(rel)) continue;
+    if (predicate(rel)) out.push(rel);
   }
   return out.sort();
 }
@@ -477,6 +467,7 @@ export interface SiteResourceResolverOptions {
 
 export interface SiteResourceResolver {
   rewriteHtml(html: string, ctx: ResourceResolveContext): string;
+  rewriteHtmlRoot(root: ParsedHtmlElement, ctx: ResourceResolveContext): boolean;
   signatureForHtml(html: string, ctx: ResourceResolveContext): string;
 }
 
@@ -493,6 +484,7 @@ export function createSiteResourceResolver(
 ): SiteResourceResolver {
   const noop: SiteResourceResolver = {
     rewriteHtml: (html) => html,
+    rewriteHtmlRoot: () => false,
     signatureForHtml: () => "",
   };
 
@@ -615,22 +607,37 @@ export function createSiteResourceResolver(
     return null;
   };
 
+  const rewriteHtmlRoot = (root: ParsedHtmlElement, ctx: ResourceResolveContext): boolean => {
+    let mutated = false;
+    for (const img of root.querySelectorAll("img[src]")) {
+      const rawAttr = img.getAttribute("src");
+      if (!rawAttr) continue;
+      const decoded = decodeHtmlEntities(rawAttr);
+      const resolved = resolveSrc(decoded, ctx, true);
+      if (resolved) {
+        img.setAttribute("src", escapeHtml(resolved));
+        mutated = true;
+      }
+    }
+    return mutated;
+  };
+
   return {
+    rewriteHtmlRoot,
     rewriteHtml(html: string, ctx: ResourceResolveContext): string {
       if (!html.includes("<img")) return html;
-      return html.replace(IMG_SRC_ATTR_RE, (full, pre: string, src: string, post: string) => {
-        const resolved = resolveSrc(src, ctx, true);
-        return resolved ? `${pre}${resolved}${post}` : full;
-      });
+      const root = parseHtmlFragment(html);
+      return rewriteHtmlRoot(root, ctx) ? root.toString() : html;
     },
     signatureForHtml(html: string, ctx: ResourceResolveContext): string {
       if (!html.includes("<img")) return "";
       const parts: string[] = [];
-      IMG_SRC_ATTR_RE.lastIndex = 0;
-      let m: RegExpExecArray | null;
-      while ((m = IMG_SRC_ATTR_RE.exec(html)) !== null) {
-        const rawSrc = m[2];
-        const resolved = resolveSrc(rawSrc, ctx, false) ?? rawSrc;
+      const root = parseHtmlFragment(html);
+      for (const img of root.querySelectorAll("img[src]")) {
+        const rawAttr = img.getAttribute("src");
+        if (!rawAttr) continue;
+        const decoded = decodeHtmlEntities(rawAttr);
+        const resolved = resolveSrc(decoded, ctx, false) ?? decoded;
         parts.push(resolved);
       }
       return parts.join("|");

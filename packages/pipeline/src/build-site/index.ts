@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
   AnchorIndexSchema,
@@ -32,7 +32,8 @@ import {
   type UpstreamChangeKind,
   type VolumeId,
 } from "@riscv-cn/schema";
-import { encode as encodeHtmlEntities } from "he";
+import { decode as decodeHtmlEntities, escape as escapeHtml } from "he";
+import type { HTMLElement as ParsedHtmlElement } from "node-html-parser";
 import { isVerbose, vlog } from "../log.ts";
 import {
   readHydratedSnapshot,
@@ -44,8 +45,10 @@ import {
   cleanPlainHeadingTitle,
   extractCodeSymbols,
   htmlToPlainText,
+  parseHtmlFragment,
   renderAdocFragment,
   rewriteHtmlXrefs,
+  rewriteHtmlXrefsInRoot,
   type XrefTargetInfo,
 } from "../parser/index.ts";
 import {
@@ -84,23 +87,8 @@ export interface BuildSiteResult {
 
 function walkTomlFiles(dir: string): string[] {
   if (!existsSync(dir)) return [];
-  const results: string[] = [];
-  const stack = [dir];
-  while (stack.length > 0) {
-    const current = stack.pop()!;
-    const entries = readdirSync(current, { withFileTypes: true }).sort((a, b) =>
-      a.name.localeCompare(b.name),
-    );
-    for (const entry of entries) {
-      const fullPath = join(current, entry.name);
-      if (entry.isDirectory()) {
-        stack.push(fullPath);
-      } else if (entry.isFile() && entry.name.endsWith(".toml")) {
-        results.push(fullPath);
-      }
-    }
-  }
-  return results;
+  const glob = new Bun.Glob("**/*.toml");
+  return Array.from(glob.scanSync({ cwd: dir, onlyFiles: true }), (rel) => join(dir, rel)).sort();
 }
 
 function shortShaHash(payload: unknown): string {
@@ -148,8 +136,11 @@ function extractExtraAnchors(adoc: string, primaryAnchor?: string): string[] {
 }
 
 function extractHtmlBlockTitle(html: string): string | undefined {
-  const m = /<(?:caption|div) class="title">([^<]+)<\/(?:caption|div)>/i.exec(html);
-  const title = m?.[1]?.trim();
+  if (!html.includes("title")) return undefined;
+  const root = parseHtmlFragment(html);
+  const el = root.querySelector("caption.title, div.title");
+  if (!el) return undefined;
+  const title = decodeHtmlEntities(el.textContent).trim();
   return title || undefined;
 }
 
@@ -577,26 +568,28 @@ export async function buildSiteData(options: BuildSiteOptions): Promise<BuildSit
     defaultSha || manifestIndex.last_synced_sha || null,
   );
 
-  const enrichCitations = (html: string): string => {
-    if (bibEntries.size === 0 || !html.includes("cite-ref")) return html;
-    return html.replace(
-      /<a class="cite-ref" href="#bib-([^"]+)" data-cite-key="([^"]+)"(?: data-cite-mode="([^"]*)")?>([^<]*)<\/a>/g,
-      (full, _hrefKey: string, key: string, mode: string | undefined, inner: string) => {
-        const entry = bibEntries.get(key);
-        if (!entry) return full;
-        const formatted = encodeHtmlEntities(formatBibEntry(entry));
-        let label = inner;
-        if (mode === "year" && entry.year) label = encodeHtmlEntities(entry.year);
-        else if ((mode === "author" || mode === "t") && entry.author) {
-          const shortAuthor = entry.author.split(/\s+and\s+/i)[0].split(",")[0].trim();
-          label = mode === "t" && entry.year
-            ? encodeHtmlEntities(`${shortAuthor} (${entry.year})`)
-            : encodeHtmlEntities(shortAuthor);
-        }
-        const modeAttr = mode ? ` data-cite-mode="${mode}"` : "";
-        return `<a class="cite-ref" href="#bib-${key}" data-cite-key="${key}"${modeAttr} title="${formatted}" data-cite-text="${formatted}">${label}</a>`;
-      },
-    );
+  const enrichCitationsInRoot = (root: ParsedHtmlElement): boolean => {
+    if (bibEntries.size === 0) return false;
+    let mutated = false;
+    for (const a of root.querySelectorAll("a.cite-ref[data-cite-key]")) {
+      const key = decodeHtmlEntities(a.getAttribute("data-cite-key") ?? "").trim();
+      const entry = key ? bibEntries.get(key) : undefined;
+      if (!entry) continue;
+      mutated = true;
+      const formatted = escapeHtml(formatBibEntry(entry));
+      a.setAttribute("title", formatted);
+      a.setAttribute("data-cite-text", formatted);
+
+      const mode = a.getAttribute("data-cite-mode")?.trim();
+      if (mode === "year" && entry.year) {
+        a.set_content(escapeHtml(entry.year));
+      } else if ((mode === "author" || mode === "t") && entry.author) {
+        const shortAuthor = entry.author.split(/\s+and\s+/i)[0].split(",")[0].trim();
+        const label = mode === "t" && entry.year ? `${shortAuthor} (${entry.year})` : shortAuthor;
+        a.set_content(escapeHtml(label));
+      }
+    }
+    return mutated;
   };
 
   // Identify dynamic units (containing images or links/xrefs) so static units are rendered once.
@@ -737,9 +730,14 @@ export async function buildSiteData(options: BuildSiteOptions): Promise<BuildSit
     symbols: ReadonlyMap<string, XrefTargetInfo>,
   ): string => {
     const baseHtml = getRenderedHtml(text, kind);
-    const resHtml = resourceResolver.rewriteHtml(baseHtml, ctx);
-    const xrefHtml = rewriteHtmlXrefs(resHtml, lang, symbols);
-    return enrichCitations(xrefHtml);
+    if (!baseHtml || (!baseHtml.includes("<img") && !baseHtml.includes("<a"))) {
+      return baseHtml;
+    }
+    const root = parseHtmlFragment(baseHtml);
+    const mutatedImg = resourceResolver.rewriteHtmlRoot(root, ctx);
+    const mutatedXref = rewriteHtmlXrefsInRoot(root, lang, symbols);
+    const mutatedCite = enrichCitationsInRoot(root);
+    return mutatedImg || mutatedXref || mutatedCite ? root.toString() : baseHtml;
   };
 
   const buildChapterRenderableIds = (chap: HydratedSnapshot["volumes"][number]["chapters"][number]): string[] => {

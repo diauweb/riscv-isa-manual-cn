@@ -10,7 +10,7 @@ import type {
   VolumeId,
   VolumeNode,
 } from "@riscv-cn/schema";
-import { computeUnitId, normalizeAdocBlock } from "./hash.ts";
+import { computeUnitId, normalizeAdocBlock, stripOuterBookTitleQuotes } from "./hash.ts";
 import { expandRiscvMacrosPlain } from "./macros.ts";
 import { vlog } from "../log.ts";
 
@@ -579,7 +579,7 @@ export function cleanPlainHeadingTitle(raw: string): string {
     .replace(/\s*\[\[[^\]]+\]\]\s*$/, "")
     .trim();
   const decoded = decodeBasicEntities(expandRiscvMacrosPlain(withoutMarkers));
-  return decoded
+  const cleaned = decoded
     .replace(/"`([^`]+)`"/g, '"$1"')
     .replace(/'`([^`]+)`'/g, "'$1'")
     .replace(/\[[^\]]+\]#([^#]+)#/g, "$1")
@@ -588,6 +588,7 @@ export function cleanPlainHeadingTitle(raw: string): string {
     .replace(/`([^`]+)`/g, "$1")
     .replace(/\s+/g, " ")
     .trim();
+  return stripOuterBookTitleQuotes(cleaned);
 }
 
 function cleanHeadingText(rawHeading: string, fallbackTitle: string): string {

@@ -3,17 +3,19 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {
+  cleanPlainHeadingTitle,
   computeUnitId,
-  expandRiscvMacrosForHtml,
   expandRiscvMacrosPlain,
   extractCodeSymbols,
   extractRiscvMacroTokens,
+  hasOuterBookTitleQuotes,
   htmlToPlainText,
   normalizeAdocBlock,
   parseRepositorySnapshot,
   parseVolumeEntry,
   renderAdocFragment,
   rewriteHtmlXrefs,
+  stripOuterBookTitleQuotes,
 } from "../src/parser/index.ts";
 import { formatBibEntry, parseBibtex } from "../src/parser/bibtex.ts";
 
@@ -963,18 +965,31 @@ describe("htmlToPlainText and extractCodeSymbols", () => {
     expect(html).toContain('data-cite-mode="t"');
 
     const bib = parseBibtex(`
+@string{ucb = "UC Berkeley"}
 @techreport{waterman2014,
   author = {Andrew Waterman and Yunsup Lee},
   title = {{The RISC-V Instruction Set Manual}},
-  institution = {UC Berkeley},
+  institution = ucb # { EECS},
   year = {2014}
+}
+@article{godel1931,
+  author = {Kurt G{\\"o}del},
+  title = {Caf{\\'e} Logic \\& Foundations},
+  journal = {Monatshefte},
+  year = {1931}
 }
 `);
     const entry = bib.get("waterman2014");
     expect(entry).toBeDefined();
     expect(formatBibEntry(entry!)).toContain("Andrew Waterman and Yunsup Lee");
     expect(formatBibEntry(entry!)).toContain("The RISC-V Instruction Set Manual");
+    expect(formatBibEntry(entry!)).toContain("UC Berkeley EECS");
     expect(formatBibEntry(entry!)).toContain("2014");
+
+    const godel = bib.get("godel1931");
+    expect(godel).toBeDefined();
+    expect(godel!.author).toBe("Kurt Gödel");
+    expect(godel!.title).toBe("Café Logic & Foundations");
   });
 
   it("splits Volume IV: Debug and Trace into the debug volume", () => {
@@ -1008,8 +1023,8 @@ describe("htmlToPlainText and extractCodeSymbols", () => {
 
   it("preserves hyphen prefixes, canonicalizes inst: aliases, and protects multi-line curved quotes during macro expansion", () => {
     const extPrefixSrc = "Software for non-ext:ziccid[] machines and pre-ext:ziccid[] semantics.";
-    expect(expandRiscvMacrosForHtml(extPrefixSrc)).toContain(
-      'for non-+++<span class="rv-ext">Ziccid</span>+++ machines and pre-+++<span class="rv-ext">Ziccid</span>+++ semantics.',
+    expect(renderAdocFragment(extPrefixSrc, "paragraph")).toContain(
+      'for non-<span class="rv-ext">Ziccid</span> machines and pre-<span class="rv-ext">Ziccid</span> semantics.',
     );
     expect(expandRiscvMacrosPlain(extPrefixSrc)).toBe(
       "Software for non-Ziccid machines and pre-Ziccid semantics.",
@@ -1017,8 +1032,8 @@ describe("htmlToPlainText and extractCodeSymbols", () => {
     expect(extractRiscvMacroTokens(extPrefixSrc)).toEqual(["ext:ziccid[]", "ext:ziccid[]"]);
 
     const rangeSrc = "Counters csr:hpmcounter3[]-csr:hpmcounter31[]";
-    expect(expandRiscvMacrosForHtml(rangeSrc)).toBe(
-      "Counters +++<code>hpmcounter3</code>+++-+++<code>hpmcounter31</code>+++",
+    expect(renderAdocFragment(rangeSrc, "paragraph")).toContain(
+      "Counters <code>hpmcounter3</code>-<code>hpmcounter31</code>",
     );
     expect(expandRiscvMacrosPlain(rangeSrc)).toBe("Counters hpmcounter3-hpmcounter31");
     expect(extractRiscvMacroTokens(rangeSrc)).toEqual([
@@ -1029,12 +1044,34 @@ describe("htmlToPlainText and extractCodeSymbols", () => {
     expect(extractRiscvMacroTokens("Without executing inst:fence.i[].")).toEqual([
       "insn:fence.i[]",
     ]);
+    expect(renderAdocFragment("Keep my_insn:foo[] literal and csr:mstatus_a[foo_bar].", "paragraph")).toContain(
+      "my_insn:foo[] literal and <code>mstatus_a.foo_bar</code>.",
+    );
 
     const multiLineCurved =
       'After "`Arbitrary unrelated\nload`", run insn:fence.i[] with `x0`.';
-    expect(expandRiscvMacrosForHtml(multiLineCurved)).toBe(
-      'After "`Arbitrary unrelated\nload`", run +++<code>FENCE.I</code>+++ with `x0`.',
+    expect(renderAdocFragment(multiLineCurved, "paragraph")).toContain(
+      "run <code>FENCE.I</code> with <code>x0</code>.",
     );
     expect(extractRiscvMacroTokens(multiLineCurved)).toEqual(["insn:fence.i[]"]);
+  });
+
+  it("unwraps outer Chinese book-title quotes from headings without touching inner citations", () => {
+    expect(hasOuterBookTitleQuotes("《RISC-V 指令集手册，第一卷：非特权架构》")).toBe(true);
+    expect(hasOuterBookTitleQuotes("关于《规范 A》与《规范 B》的说明")).toBe(false);
+
+    expect(stripOuterBookTitleQuotes("  《RISC-V 指令集手册，第一卷：非特权架构》 ")).toBe(
+      "RISC-V 指令集手册，第一卷：非特权架构",
+    );
+    expect(stripOuterBookTitleQuotes("关于《规范 A》与《规范 B》的说明")).toBe(
+      "关于《规范 A》与《规范 B》的说明",
+    );
+
+    expect(cleanPlainHeadingTitle("= 《RISC-V 指令集手册，第一卷：非特权架构》")).toBe(
+      "RISC-V 指令集手册，第一卷：非特权架构",
+    );
+    expect(cleanPlainHeadingTitle("== 关于《规范 A》与《规范 B》的说明")).toBe(
+      "关于《规范 A》与《规范 B》的说明",
+    );
   });
 });

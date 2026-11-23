@@ -1,12 +1,4 @@
-function escapeHtml(text: string): string {
-  return text
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
-}
-
-const VERBATIM_FENCE_RE = /^(\-{4,}|\.{4,}|\+{4,}|`{3,})(.*)$/;
+const VERBATIM_FENCE_RE = /^(-{4,}|\.{4,}|\+{4,}|`{3,})(.*)$/;
 const INLINE_PROTECTED_RE =
   /(\+\+\+[\s\S]*?\+\+\+|pass:\w*\[[^\]]*\]|"`[^`]*`"|'`[^`]*`'|``[^`\n]+?''|`{2,}[^`\n]+?`{2,}|`[^`\n]+`)/g;
 
@@ -55,7 +47,7 @@ export function formatRiscvCsrText(target: string, attr: string): string {
   return cleanTarget || cleanAttr;
 }
 
-function normalizeInsnAnchorSlug(target: string): string {
+export function normalizeInsnAnchorSlug(target: string): string {
   return target
     .trim()
     .toLowerCase()
@@ -63,10 +55,7 @@ function normalizeInsnAnchorSlug(target: string): string {
     .replace(/^-+|-+$/g, "");
 }
 
-function replaceInlineMacrosInSegment(
-  segment: string,
-  mode: "html" | "plain",
-): string {
+function replacePlainMacrosInSegment(segment: string): string {
   RISCV_MACRO_RE.lastIndex = 0;
   return segment.replace(
     RISCV_MACRO_RE,
@@ -76,48 +65,19 @@ function replaceInlineMacrosInSegment(
       }
       switch (macro) {
         case "insn":
-        case "inst": {
-          if (!target && !attr) return full;
-          const text = formatRiscvInsnText(target, attr);
-          return mode === "html"
-            ? `+++<code>${escapeHtml(text)}</code>+++`
-            : text;
-        }
-        case "insnlink": {
-          if (!target) return full;
-          const label = attr.trim() || formatRiscvInsnText(target, "");
-          if (mode === "plain") return label;
-          const slug = normalizeInsnAnchorSlug(target);
-          return `+++<a class="rv-insnlink" data-rv-insnlink="${escapeHtml(target.trim())}" href="#insns-${escapeHtml(slug)}"><code>${escapeHtml(label)}</code></a>+++`;
-        }
-        case "csr": {
-          const text = formatRiscvCsrText(target, attr);
-          if (!text) return full;
-          return mode === "html"
-            ? `+++<code>${escapeHtml(text)}</code>+++`
-            : text;
-        }
-        case "ext": {
-          if (!target) return full;
-          const label = attr.trim() || formatRiscvExtensionName(target);
-          return mode === "html"
-            ? `+++<span class="rv-ext">${escapeHtml(label)}</span>+++`
-            : label;
-        }
-        case "extlink": {
-          if (!target) return full;
-          const label = attr.trim() || formatRiscvExtensionName(target);
-          if (mode === "plain") return label;
-          const rawTarget = target.trim();
-          return `+++<a class="rv-extlink" data-rv-extlink="${escapeHtml(rawTarget)}" href="#${escapeHtml(rawTarget.toLowerCase())}">${escapeHtml(label)}</a>+++`;
-        }
+        case "inst":
+          return !target && !attr ? full : formatRiscvInsnText(target, attr);
+        case "insnlink":
+          return !target ? full : attr.trim() || formatRiscvInsnText(target, "");
+        case "csr":
+          return formatRiscvCsrText(target, attr) || full;
+        case "ext":
+        case "extlink":
+          return !target ? full : attr.trim() || formatRiscvExtensionName(target);
         case "qty": {
           const num = target.trim();
           const unit = attr.trim();
-          if (!num || !unit) return full;
-          return mode === "html"
-            ? `+++<span class="rv-qty">${escapeHtml(num)}&#160;${escapeHtml(unit)}</span>+++`
-            : `${num} ${unit}`;
+          return !num || !unit ? full : `${num} ${unit}`;
         }
         default:
           return full;
@@ -126,7 +86,7 @@ function replaceInlineMacrosInSegment(
   );
 }
 
-interface TextChunk {
+export interface TextChunk {
   fenced: boolean;
   text: string;
 }
@@ -136,7 +96,7 @@ interface TextChunk {
  * consecutive non-fenced lines together so multi-line passthroughs and curved
  * quotes are matched intact.
  */
-function splitVerbatimFences(adoc: string): TextChunk[] {
+export function splitVerbatimFences(adoc: string): TextChunk[] {
   const lines = adoc.replace(/\r\n?/g, "\n").split("\n");
   const chunks: TextChunk[] = [];
   let activeFence: string | null = null;
@@ -215,36 +175,16 @@ function mapUnprotectedSegments(
   return result;
 }
 
-function transformUnprotectedText(
-  adoc: string,
-  mode: "html" | "plain",
-): string {
-  return splitVerbatimFences(adoc)
-    .map((chunk) =>
-      chunk.fenced
-        ? chunk.text
-        : mapUnprotectedSegments(chunk.text, (segment) =>
-            replaceInlineMacrosInSegment(segment, mode),
-          ),
-    )
-    .join("\n");
-}
-
-/**
- * Pre-expand upstream RISC-V custom inline macros outside fenced verbatim blocks
- * and inline code spans into unconstrained AsciiDoc passthroughs (`+++...+++`)
- * before invoking `asciidoctor.convert`.
- */
-export function expandRiscvMacrosForHtml(adoc: string): string {
-  return transformUnprotectedText(adoc, "html");
-}
-
 /**
  * Expand upstream RISC-V custom inline macros into clean display plain text
  * for section titles, TOC entries, and search indexing.
  */
 export function expandRiscvMacrosPlain(text: string): string {
-  return transformUnprotectedText(text, "plain");
+  return splitVerbatimFences(text)
+    .map((chunk) =>
+      chunk.fenced ? chunk.text : mapUnprotectedSegments(chunk.text, replacePlainMacrosInSegment),
+    )
+    .join("\n");
 }
 
 /**

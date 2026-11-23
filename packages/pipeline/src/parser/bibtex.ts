@@ -1,3 +1,7 @@
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import { initSync, parse, type Name } from "@retorquere/bibtex-parser";
+
 export interface BibEntry {
   key: string;
   type: string;
@@ -9,118 +13,91 @@ export interface BibEntry {
   doi?: string;
 }
 
-function cleanBibValue(raw: string): string {
-  return raw
-    .replace(/\s+/g, " ")
-    .replace(/\\&/g, "&")
-    .replace(/~/g, " ")
-    .replace(/[{}]/g, "")
-    .trim();
+let wasmInitialized = false;
+
+function ensureWasmInit(): void {
+  if (wasmInitialized) return;
+  const wasmPath = fileURLToPath(
+    import.meta.resolve("@retorquere/bibtex-parser/bibtex_parser_bg.wasm"),
+  );
+  initSync({ module: readFileSync(wasmPath) });
+  wasmInitialized = true;
 }
 
-function readBalanced(src: string, start: number, openChar: string, closeChar: string): [string, number] {
-  let depth = 0;
-  let i = start;
-  const outStart = start + 1;
-  while (i < src.length) {
-    const ch = src[i];
-    if (ch === "\\" && i + 1 < src.length) {
-      i += 2;
-      continue;
-    }
-    if (ch === openChar) depth++;
-    else if (ch === closeChar) {
-      depth--;
-      if (depth === 0) {
-        return [src.slice(outStart, i), i + 1];
-      }
-    }
-    i++;
+function cleanFieldText(raw: unknown): string | undefined {
+  if (typeof raw === "string") {
+    const cleaned = raw.normalize("NFC").replace(/\s+/g, " ").trim();
+    return cleaned || undefined;
   }
-  return [src.slice(outStart), src.length];
+  if (Array.isArray(raw)) {
+    const joined = raw
+      .map((item) => (typeof item === "string" ? item.trim() : ""))
+      .filter(Boolean)
+      .join(", ")
+      .normalize("NFC")
+      .replace(/\s+/g, " ")
+      .trim();
+    return joined || undefined;
+  }
+  return undefined;
 }
 
-function readQuoted(src: string, start: number): [string, number] {
-  let i = start + 1;
-  const outStart = i;
-  while (i < src.length) {
-    const ch = src[i];
-    if (ch === "\\" && i + 1 < src.length) {
-      i += 2;
-      continue;
-    }
-    if (ch === '"') {
-      return [src.slice(outStart, i), i + 1];
-    }
-    i++;
-  }
-  return [src.slice(outStart), src.length];
+function formatCreators(creators: readonly Name[] | undefined): string | undefined {
+  if (!creators || creators.length === 0) return undefined;
+  const names = creators
+    .map((creator) => {
+      if (creator.name) return creator.name.normalize("NFC").trim();
+      return [creator.firstName, creator.prefix, creator.lastName, creator.suffix]
+        .filter(Boolean)
+        .join(" ")
+        .normalize("NFC")
+        .replace(/\s+/g, " ")
+        .trim();
+    })
+    .filter(Boolean);
+  return names.length > 0 ? names.join(" and ") : undefined;
 }
 
 /** Parse BibTeX `.bib` content into a key-indexed map of entries. */
 export function parseBibtex(content: string): Map<string, BibEntry> {
   const entries = new Map<string, BibEntry>();
-  let i = 0;
-  while (i < content.length) {
-    const at = content.indexOf("@", i);
-    if (at < 0) break;
-    const headerMatch = /^@([a-zA-Z]+)\s*([{(])/.exec(content.slice(at));
-    if (!headerMatch) {
-      i = at + 1;
-      continue;
-    }
-    const type = headerMatch[1].toLowerCase();
-    const open = headerMatch[2];
-    const close = open === "{" ? "}" : ")";
-    const bodyStart = at + headerMatch[0].length - 1;
-    const [body, nextIdx] = readBalanced(content, bodyStart, open, close);
-    i = nextIdx;
+  if (!content.trim()) return entries;
 
-    if (type === "comment" || type === "preamble" || type === "string") continue;
+  ensureWasmInit();
+  let library;
+  try {
+    library = parse(content, { english: [] });
+  } catch {
+    return entries;
+  }
 
-    const commaIdx = body.indexOf(",");
-    if (commaIdx < 0) continue;
-    const key = body.slice(0, commaIdx).trim();
+  for (const item of library.entries) {
+    const key = item.key.trim();
     if (!key) continue;
-
-    const fields: Record<string, string> = {};
-    let pos = commaIdx + 1;
-    while (pos < body.length) {
-      while (pos < body.length && /[\s,]/.test(body[pos])) pos++;
-      if (pos >= body.length) break;
-      const nameMatch = /^([a-zA-Z0-9_-]+)\s*=\s*/.exec(body.slice(pos));
-      if (!nameMatch) break;
-      const fieldName = nameMatch[1].toLowerCase();
-      pos += nameMatch[0].length;
-      if (pos >= body.length) break;
-
-      let val = "";
-      if (body[pos] === "{") {
-        const [v, np] = readBalanced(body, pos, "{", "}");
-        val = v;
-        pos = np;
-      } else if (body[pos] === '"') {
-        const [v, np] = readQuoted(body, pos);
-        val = v;
-        pos = np;
-      } else {
-        const end = body.slice(pos).search(/[,\n]/);
-        const sliceEnd = end < 0 ? body.length : pos + end;
-        val = body.slice(pos, sliceEnd).trim();
-        pos = sliceEnd;
-      }
-      fields[fieldName] = cleanBibValue(val);
-    }
+    const fields = item.fields as Record<string, unknown>;
+    const authors =
+      formatCreators(item.fields.author) ?? formatCreators(item.fields.editor);
+    const venue =
+      cleanFieldText(fields.booktitle) ??
+      cleanFieldText(fields.journal) ??
+      cleanFieldText(fields.journaltitle) ??
+      cleanFieldText(fields.institution) ??
+      cleanFieldText(fields.publisher) ??
+      cleanFieldText(fields.organization) ??
+      cleanFieldText(fields.howpublished);
+    const year =
+      cleanFieldText(fields.year) ??
+      cleanFieldText(fields.date)?.match(/\b\d{4}\b/)?.[0];
 
     entries.set(key, {
       key,
-      type,
-      title: fields.title,
-      author: fields.author || fields.editor,
-      year: fields.year,
-      venue: fields.booktitle || fields.journal || fields.institution || fields.publisher || fields.howpublished,
-      url: fields.url,
-      doi: fields.doi,
+      type: item.type.toLowerCase(),
+      title: cleanFieldText(fields.title),
+      author: authors,
+      year,
+      venue,
+      url: cleanFieldText(fields.url),
+      doi: cleanFieldText(fields.doi),
     });
   }
   return entries;
