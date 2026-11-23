@@ -14,6 +14,7 @@ import {
 } from "@riscv-cn/schema";
 import { buildSiteData } from "../src/build-site/index.ts";
 import { readHydratedSnapshot, writeHydratedSnapshot } from "../src/manifests/index.ts";
+import { computeUnitId } from "../src/parser/index.ts";
 import { contentAddressedAssetName, gitBlobSha1 } from "../src/resources.ts";
 import { runSync } from "../src/sync/index.ts";
 import { parseUnitToml, serializeUnitToml, unitRelPath } from "../src/toml/index.ts";
@@ -2350,5 +2351,726 @@ describe("sync, validate, and build-site integration", () => {
     expect(htmlWithMirror).toContain("Andrew Waterman and Yunsup Lee");
     expect(htmlWithMirror).toContain(">Andrew Waterman (2014)</a>");
     expect(htmlWithMirror).toBe(htmlWithUpstream);
+  });
+
+  it("validates data repo when GLOSSARY.md is intentionally empty and rejects missing GLOSSARY.md", async () => {
+    const upstreamDir = makeTempDir("riscv-blank-glossary-up-");
+    const dataDir = makeTempDir("riscv-blank-glossary-data-");
+    const outDir = makeTempDir("riscv-blank-glossary-out-");
+
+    initGitRepo(upstreamDir);
+    mkdirSync(join(upstreamDir, "src"), { recursive: true });
+    writeFileSync(
+      join(upstreamDir, "src", "riscv-unprivileged.adoc"),
+      [
+        "= RISC-V Unprivileged Specification",
+        "",
+        "== Introduction",
+        "",
+        "Register `x0` is hardwired to zero.",
+      ].join("\n"),
+      "utf8",
+    );
+    git(["add", "-A"], upstreamDir);
+    git(["commit", "-m", "feat: minimal spec"], upstreamDir);
+
+    initGitRepo(dataDir);
+    mkdirSync(join(dataDir, "manifests"), { recursive: true });
+    writeFileSync(join(dataDir, "GLOSSARY.md"), "", "utf8");
+    writeFileSync(
+      join(dataDir, "manifests", "index.json"),
+      JSON.stringify({
+        upstream_repo: upstreamDir,
+        baseline_cutoff: "2020-01-01",
+        last_synced_sha: null,
+        known_tags: {},
+        commits: [],
+      }),
+      "utf8",
+    );
+    git(["add", "-A"], dataDir);
+    git(["commit", "-m", "chore: init data with blank GLOSSARY.md"], dataDir);
+
+    const syncRes = await runSync({
+      upstreamUrlOrPath: upstreamDir,
+      dataDir,
+      provider: "mock",
+    });
+    expect(syncRes.processedCommits).toBe(1);
+    expect(syncRes.hasRemaining).toBe(false);
+
+    const validBlank = await validateDataRepo(dataDir);
+    expect(validBlank.ok).toBe(true);
+    expect(validBlank.errors).toEqual([]);
+
+    await buildSiteData({ dataDir, outDir });
+    const siteIndex = SiteIndexSchema.parse(
+      JSON.parse(readFileSync(join(outDir, "index.json"), "utf8")),
+    );
+    expect(siteIndex.glossary_markdown).toBe("");
+
+    const headingPath = join(dataDir, unitRelPath(computeUnitId("heading", "Introduction")));
+    const originalHeadingRaw = readFileSync(headingPath, "utf8");
+    const parsedHeading = parseUnitToml(originalHeadingRaw);
+    expect(parsedHeading.translatable).toBe(true);
+    if (parsedHeading.translatable) {
+      writeFileSync(
+        headingPath,
+        serializeUnitToml({ ...parsedHeading, zh: "《引言》" }),
+        "utf8",
+      );
+    }
+    const invalidHeadingQuotes = await validateDataRepo(dataDir);
+    expect(invalidHeadingQuotes.ok).toBe(false);
+    expect(invalidHeadingQuotes.errors.some((e) => e.includes("Chinese book-title quotes"))).toBe(true);
+    writeFileSync(headingPath, originalHeadingRaw, "utf8");
+
+    rmSync(join(dataDir, "GLOSSARY.md"));
+    const invalidMissing = await validateDataRepo(dataDir);
+    expect(invalidMissing.ok).toBe(false);
+    expect(invalidMissing.errors).toContain("Missing GLOSSARY.md");
+  });
+
+  it("resolves bidirectional <translation_reference> across reverse HEAD backfill (penetrating untranslated hops) and forward approved priority", async () => {
+    const upstreamDir = makeTempDir("riscv-bidir-ref-up-");
+    const dataDir = makeTempDir("riscv-bidir-ref-data-");
+
+    initGitRepo(upstreamDir);
+    mkdirSync(join(upstreamDir, "src"), { recursive: true });
+
+    const makeStageAdoc = (stage: number) =>
+      [
+        "= RISC-V Unprivileged Specification",
+        "",
+        "== Calling Convention",
+        "",
+        `In RV64I systems, register \`x1\` stores the return address for standard procedure calls during stage ${stage} execution.`,
+      ].join("\n");
+
+    // C0 (tagged ratified 20240411) -> C1 -> C2 -> C3 (HEAD)
+    // Queue order in runSync: C3 (HEAD) -> C0 (ratified) -> C2 -> C1
+    writeFileSync(join(upstreamDir, "src", "riscv-unprivileged.adoc"), makeStageAdoc(0), "utf8");
+    git(["add", "-A"], upstreamDir);
+    git(["commit", "-m", "feat: stage 0"], upstreamDir);
+    git(["tag", "20240411"], upstreamDir);
+
+    writeFileSync(join(upstreamDir, "src", "riscv-unprivileged.adoc"), makeStageAdoc(1), "utf8");
+    git(["add", "-A"], upstreamDir);
+    git(["commit", "-m", "docs: tweak to stage 1"], upstreamDir);
+
+    writeFileSync(join(upstreamDir, "src", "riscv-unprivileged.adoc"), makeStageAdoc(2), "utf8");
+    git(["add", "-A"], upstreamDir);
+    git(["commit", "-m", "docs: tweak to stage 2"], upstreamDir);
+
+    writeFileSync(join(upstreamDir, "src", "riscv-unprivileged.adoc"), makeStageAdoc(3), "utf8");
+    git(["add", "-A"], upstreamDir);
+    git(["commit", "-m", "docs: tweak to stage 3"], upstreamDir);
+
+    initGitRepo(dataDir);
+    mkdirSync(join(dataDir, "manifests"), { recursive: true });
+    writeFileSync(join(dataDir, "GLOSSARY.md"), "# Glossary\n", "utf8");
+    writeFileSync(
+      join(dataDir, "manifests", "index.json"),
+      JSON.stringify({
+        upstream_repo: upstreamDir,
+        baseline_cutoff: "2020-01-01",
+        last_synced_sha: null,
+        known_tags: {},
+        commits: [],
+      }),
+      "utf8",
+    );
+    git(["add", "-A"], dataDir);
+    git(["commit", "-m", "chore: init data"], dataDir);
+
+    const capturedPrompts: string[] = [];
+    setGenerateObjectForTest((async (opts: { prompt: string }) => {
+      capturedPrompts.push(opts.prompt);
+      const matches = [
+        ...opts.prompt.matchAll(/<unit id="([0-9a-f]{32})" kind="([^"]+)">\n([\s\S]*?)\n<\/unit>/g),
+      ];
+      return {
+        object: {
+          translations: matches.map(([, id, kind, en]) => {
+            if (kind === "heading") {
+              return { unit_id: id, zh: `标题 ${en}` };
+            }
+            const stageMatch = /stage (\d+) execution/.exec(en);
+            const stageNum = stageMatch ? stageMatch[1] : "?";
+            return {
+              unit_id: id,
+              zh: `在 RV64I 系统中，寄存器 \`x1\` 在阶段 ${stageNum} 执行期间保存标准过程调用的返回地址。`,
+            };
+          }),
+        },
+      } as never;
+    }) as never);
+
+    const syncInitial = await runSync({
+      upstreamUrlOrPath: upstreamDir,
+      dataDir,
+      provider: "google",
+      llmConcurrency: 1,
+    });
+    expect(syncInitial.processedCommits).toBe(4);
+    expect(syncInitial.hasRemaining).toBe(false);
+    expect(capturedPrompts).toHaveLength(4);
+
+    // 1st call: C3 (HEAD, stage 3) — all ancestors untranslated, so no <translation_reference>
+    expect(capturedPrompts[0]).toContain("stage 3 execution.");
+    expect(capturedPrompts[0]).not.toContain("<translation_reference");
+
+    // 2nd call: C0 (ratified 20240411, stage 0) — penetrates untranslated C1 & C2 (2 hops) to reference C3 (stage 3)
+    expect(capturedPrompts[1]).toContain("stage 0 execution.");
+    expect(capturedPrompts[1]).toContain("<translation_reference");
+    expect(capturedPrompts[1]).toContain("stage [-3-]{+0+} execution.");
+    expect(capturedPrompts[1]).toContain(
+      "<reference_translation>\n在 RV64I 系统中，寄存器 `x1` 在阶段 3 执行期间保存标准过程调用的返回地址。\n</reference_translation>",
+    );
+
+    // 3rd call: C2 (stage 2) — picks closer C3 (1 hop) over C0 (2 hops)
+    expect(capturedPrompts[2]).toContain("stage 2 execution.");
+    expect(capturedPrompts[2]).toContain("<translation_reference");
+    expect(capturedPrompts[2]).toContain("stage [-3-]{+2+} execution.");
+    expect(capturedPrompts[2]).toContain(
+      "<reference_translation>\n在 RV64I 系统中，寄存器 `x1` 在阶段 3 执行期间保存标准过程调用的返回地址。\n</reference_translation>",
+    );
+
+    // 4th call: C1 (stage 1) — receives <translation_reference> from translated 1-hop neighbor
+    expect(capturedPrompts[3]).toContain("stage 1 execution.");
+    expect(capturedPrompts[3]).toContain("<translation_reference");
+
+    // Mark stage 2 unit as "approved" and push C4 (stage 4): approved at depth 2 outranks machine stage 3 at depth 1
+    const unitsDir = join(dataDir, "units");
+    for (const prefix of readdirSync(unitsDir)) {
+      for (const file of readdirSync(join(unitsDir, prefix))) {
+        const full = join(unitsDir, prefix, file);
+        const parsed = parseUnitToml(readFileSync(full, "utf8"));
+        if (parsed.translatable && parsed.en.includes("stage 2 execution.")) {
+          writeFileSync(
+            full,
+            serializeUnitToml({
+              ...parsed,
+              status: "approved",
+              zh: "【人工审校】在 RV64I 系统中，寄存器 `x1` 在阶段 2 执行期间存储标准过程调用返回地址。",
+            }),
+            "utf8",
+          );
+        }
+      }
+    }
+    git(["add", "-A"], dataDir);
+    git(["commit", "-m", "review: approve stage 2 unit"], dataDir);
+
+    writeFileSync(join(upstreamDir, "src", "riscv-unprivileged.adoc"), makeStageAdoc(4), "utf8");
+    git(["add", "-A"], upstreamDir);
+    git(["commit", "-m", "docs: tweak to stage 4"], upstreamDir);
+
+    capturedPrompts.length = 0;
+    const syncIncremental = await runSync({
+      upstreamUrlOrPath: upstreamDir,
+      dataDir,
+      provider: "google",
+      llmConcurrency: 1,
+    });
+    expect(syncIncremental.processedCommits).toBe(1);
+    expect(syncIncremental.hasRemaining).toBe(false);
+    expect(capturedPrompts).toHaveLength(1);
+    expect(capturedPrompts[0]).toContain("stage 4 execution.");
+    expect(capturedPrompts[0]).toContain("stage [-2-]{+4+} execution.");
+    expect(capturedPrompts[0]).toContain(
+      "<reference_translation>\n【人工审校】在 RV64I 系统中，寄存器 `x1` 在阶段 2 执行期间存储标准过程调用返回地址。\n</reference_translation>",
+    );
+
+    const validation = await validateDataRepo(dataDir);
+    expect(validation.ok).toBe(true);
+    expect(validation.errors).toEqual([]);
+  });
+
+  it("backfills disjoint pages from lower-priority snapshots while guarding 1-hop neighbors of an in-flight HEAD page", async () => {
+    const upstreamDir = makeTempDir("riscv-xsnap-backfill-up-");
+    const dataDir = makeTempDir("riscv-xsnap-backfill-data-");
+
+    initGitRepo(upstreamDir);
+    mkdirSync(join(upstreamDir, "src"), { recursive: true });
+
+    // C0 (ratified 20240411): Legacy Disjoint Chapter + Slow Chapter Part Zero
+    writeFileSync(
+      join(upstreamDir, "src", "riscv-unprivileged.adoc"),
+      [
+        "= RISC-V Unprivileged Specification",
+        "",
+        "== Legacy Disjoint Chapter",
+        "",
+        "Legacy disjoint text removed before head.",
+        "",
+        "== Slow Long Running Chapter Guide Part Zero",
+        "",
+        "The instruction fetch unit decodes compressed instructions sequentially during stage zero execution.",
+      ].join("\n"),
+      "utf8",
+    );
+    git(["add", "-A"], upstreamDir);
+    git(["commit", "-m", "feat: commit 0"], upstreamDir);
+    git(["tag", "20240411"], upstreamDir);
+
+    // C1 (HEAD): Fast Head Chapter + Slow Chapter Part One (modified 1-hop neighbor of Part Zero, no shared unit_ids)
+    writeFileSync(
+      join(upstreamDir, "src", "riscv-unprivileged.adoc"),
+      [
+        "= RISC-V Unprivileged Specification",
+        "",
+        "== Fast Head Chapter",
+        "",
+        "Short fast text.",
+        "",
+        "== Slow Long Running Chapter Guide Part One",
+        "",
+        "The instruction fetch unit decodes compressed instructions sequentially during stage one execution.",
+      ].join("\n"),
+      "utf8",
+    );
+    git(["add", "-A"], upstreamDir);
+    git(["commit", "-m", "feat: commit 1 head"], upstreamDir);
+
+    initGitRepo(dataDir);
+    mkdirSync(join(dataDir, "manifests"), { recursive: true });
+    writeFileSync(join(dataDir, "GLOSSARY.md"), "# Glossary\n", "utf8");
+    writeFileSync(
+      join(dataDir, "manifests", "index.json"),
+      JSON.stringify({
+        upstream_repo: upstreamDir,
+        baseline_cutoff: "2020-01-01",
+        last_synced_sha: null,
+        known_tags: {},
+        commits: [],
+      }),
+      "utf8",
+    );
+    git(["add", "-A"], dataDir);
+    git(["commit", "-m", "chore: init"], dataDir);
+
+    let releaseSlowOne: (() => void) | undefined;
+    const slowOneBarrier = new Promise<void>((resolve) => {
+      releaseSlowOne = resolve;
+    });
+
+    const events: string[] = [];
+    const promptsByChapter = new Map<string, string>();
+    let legacyEnteredWhileSlowOneActive = false;
+    let slowOneCompleted = false;
+
+    setGenerateObjectForTest((async (opts: { prompt: string }) => {
+      const heading = matchPromptChapterHeading(opts.prompt)?.[1] ?? "unknown";
+      events.push(`enter:${heading}`);
+      promptsByChapter.set(heading, opts.prompt);
+
+      if (heading === "Legacy Disjoint Chapter") {
+        if (!slowOneCompleted) {
+          legacyEnteredWhileSlowOneActive = true;
+        }
+        releaseSlowOne?.();
+      } else if (heading === "Slow Long Running Chapter Guide Part One") {
+        await slowOneBarrier;
+      }
+
+      const matches = [
+        ...opts.prompt.matchAll(/<unit id="([0-9a-f]{32})" kind="([^"]+)">\n([\s\S]*?)\n<\/unit>/g),
+      ];
+      if (heading === "Slow Long Running Chapter Guide Part One") {
+        slowOneCompleted = true;
+      }
+      events.push(`finish:${heading}`);
+      return {
+        object: {
+          translations: matches.map(([, id, kind, en]) => {
+            if (kind === "heading") return { unit_id: id, zh: `标题 ${en}` };
+            if (en.includes("stage one execution")) {
+              return { unit_id: id, zh: "取指单元在阶段一执行期间顺序译码压缩指令。" };
+            }
+            if (en.includes("stage zero execution")) {
+              return { unit_id: id, zh: "取指单元在阶段零执行期间顺序译码压缩指令。" };
+            }
+            return { unit_id: id, zh: `[ZH] ${en}` };
+          }),
+        },
+      } as never;
+    }) as never);
+
+    const res = await runSync({
+      upstreamUrlOrPath: upstreamDir,
+      dataDir,
+      provider: "google",
+      llmConcurrency: 3,
+    });
+
+    expect(res.hasRemaining).toBe(false);
+    expect(legacyEnteredWhileSlowOneActive).toBe(true);
+    expect(events.indexOf("enter:Legacy Disjoint Chapter")).toBeLessThan(
+      events.indexOf("finish:Slow Long Running Chapter Guide Part One"),
+    );
+    expect(events.indexOf("finish:Slow Long Running Chapter Guide Part One")).toBeLessThan(
+      events.indexOf("enter:Slow Long Running Chapter Guide Part Zero"),
+    );
+
+    const slowZeroPrompt = promptsByChapter.get("Slow Long Running Chapter Guide Part Zero")!;
+    expect(slowZeroPrompt).toContain("<translation_reference");
+    expect(slowZeroPrompt).toContain(
+      "<reference_translation>\n取指单元在阶段一执行期间顺序译码压缩指令。\n</reference_translation>",
+    );
+    expect((await validateDataRepo(dataDir)).ok).toBe(true);
+  });
+
+  it("enforces multi-hop neighbor ordering under parallel cross-snapshot concurrency", async () => {
+    const upstreamDir = makeTempDir("riscv-xsnap-multihop-up-");
+    const dataDir = makeTempDir("riscv-xsnap-multihop-data-");
+
+    initGitRepo(upstreamDir);
+    mkdirSync(join(upstreamDir, "src"), { recursive: true });
+
+    const stageDoc = (stage: number, extraDisjoint = false) =>
+      [
+        "= RISC-V Unprivileged Specification",
+        "",
+        ...(extraDisjoint
+          ? ["== Old Extra Disjoint", "", "Old extra disjoint chapter text.", ""]
+          : []),
+        `== RISC-V Calling Convention Standard Chapter Part ${stage}`,
+        "",
+        `In RV64I systems, register \`x1\` stores the return address for standard procedure calls during stage ${stage} execution.`,
+      ].join("\n");
+
+    // C0 (20240411) -> C1 -> C2 -> C3 (HEAD)
+    // Queue order: C3 (rank 0) -> C0 (rank 1) -> C2 (rank 2) -> C1 (rank 3)
+    writeFileSync(join(upstreamDir, "src", "riscv-unprivileged.adoc"), stageDoc(0, true), "utf8");
+    git(["add", "-A"], upstreamDir);
+    git(["commit", "-m", "feat: stage 0"], upstreamDir);
+    git(["tag", "20240411"], upstreamDir);
+
+    writeFileSync(join(upstreamDir, "src", "riscv-unprivileged.adoc"), stageDoc(1), "utf8");
+    git(["add", "-A"], upstreamDir);
+    git(["commit", "-m", "docs: stage 1"], upstreamDir);
+
+    writeFileSync(join(upstreamDir, "src", "riscv-unprivileged.adoc"), stageDoc(2), "utf8");
+    git(["add", "-A"], upstreamDir);
+    git(["commit", "-m", "docs: stage 2"], upstreamDir);
+
+    writeFileSync(join(upstreamDir, "src", "riscv-unprivileged.adoc"), stageDoc(3), "utf8");
+    git(["add", "-A"], upstreamDir);
+    git(["commit", "-m", "docs: stage 3"], upstreamDir);
+
+    initGitRepo(dataDir);
+    mkdirSync(join(dataDir, "manifests"), { recursive: true });
+    writeFileSync(join(dataDir, "GLOSSARY.md"), "# Glossary\n", "utf8");
+    writeFileSync(
+      join(dataDir, "manifests", "index.json"),
+      JSON.stringify({
+        upstream_repo: upstreamDir,
+        baseline_cutoff: "2020-01-01",
+        last_synced_sha: null,
+        known_tags: {},
+        commits: [],
+      }),
+      "utf8",
+    );
+    git(["add", "-A"], dataDir);
+    git(["commit", "-m", "chore: init"], dataDir);
+
+    let releaseStage3: (() => void) | undefined;
+    const stage3Barrier = new Promise<void>((resolve) => {
+      releaseStage3 = resolve;
+    });
+
+    const stageChainOrder: string[] = [];
+    const promptsByTitle = new Map<string, string>();
+    let oldExtraRanDuringStage3 = false;
+    let stage3Done = false;
+
+    setGenerateObjectForTest((async (opts: { prompt: string }) => {
+      const heading = matchPromptChapterHeading(opts.prompt)?.[1] ?? "unknown";
+      promptsByTitle.set(heading, opts.prompt);
+
+      if (heading === "Old Extra Disjoint") {
+        if (!stage3Done) {
+          oldExtraRanDuringStage3 = true;
+        }
+        releaseStage3?.();
+      } else if (heading.startsWith("RISC-V Calling Convention Standard Chapter Part ")) {
+        const partNum = heading.slice(-1);
+        stageChainOrder.push(`Part ${partNum}`);
+        if (partNum === "3") {
+          await stage3Barrier;
+          stage3Done = true;
+        }
+      }
+
+      const matches = [
+        ...opts.prompt.matchAll(/<unit id="([0-9a-f]{32})" kind="([^"]+)">\n([\s\S]*?)\n<\/unit>/g),
+      ];
+      return {
+        object: {
+          translations: matches.map(([, id, kind, en]) => {
+            if (kind === "heading") return { unit_id: id, zh: `标题 ${en}` };
+            const stageMatch = /stage (\d+) execution/.exec(en);
+            if (stageMatch) {
+              return {
+                unit_id: id,
+                zh: `在 RV64I 系统中，寄存器 \`x1\` 在阶段 ${stageMatch[1]} 执行期间保存标准过程调用的返回地址。`,
+              };
+            }
+            return { unit_id: id, zh: `[ZH] ${en}` };
+          }),
+        },
+      } as never;
+    }) as never);
+
+    const res = await runSync({
+      upstreamUrlOrPath: upstreamDir,
+      dataDir,
+      provider: "google",
+      llmConcurrency: 4,
+    });
+
+    expect(res.hasRemaining).toBe(false);
+    expect(oldExtraRanDuringStage3).toBe(true);
+    expect(stageChainOrder).toEqual(["Part 3", "Part 0", "Part 2", "Part 1"]);
+
+    expect(promptsByTitle.get("RISC-V Calling Convention Standard Chapter Part 3")).not.toContain(
+      "<translation_reference",
+    );
+    expect(promptsByTitle.get("RISC-V Calling Convention Standard Chapter Part 0")).toContain(
+      "阶段 3 执行期间",
+    );
+    expect(promptsByTitle.get("RISC-V Calling Convention Standard Chapter Part 2")).toContain(
+      "阶段 3 执行期间",
+    );
+    expect(promptsByTitle.get("RISC-V Calling Convention Standard Chapter Part 1")).toContain(
+      "<translation_reference",
+    );
+    expect((await validateDataRepo(dataDir)).ok).toBe(true);
+  });
+
+  it("blocks lower-priority snapshot neighbors of unlaunched higher-priority pages until the owner page completes", async () => {
+    const upstreamDir = makeTempDir("riscv-xsnap-owner-up-");
+    const dataDir = makeTempDir("riscv-xsnap-owner-data-");
+
+    initGitRepo(upstreamDir);
+    mkdirSync(join(upstreamDir, "src"), { recursive: true });
+
+    // C0 (20240411): Old Disjoint (short) + Old Waiting Specification (contains 1-hop neighbor of Head Waiting)
+    writeFileSync(
+      join(upstreamDir, "src", "riscv-unprivileged.adoc"),
+      [
+        "= RISC-V Unprivileged Specification",
+        "",
+        "== Old Disjoint",
+        "",
+        "Old disjoint paragraph only in snapshot zero.",
+        "",
+        "== Old Waiting Specification",
+        "",
+        "The privileged architecture defines precise trap delegation rules across supervisor and machine privilege modes during stage beta processing.",
+      ].join("\n"),
+      "utf8",
+    );
+    git(["add", "-A"], upstreamDir);
+    git(["commit", "-m", "feat: commit 0"], upstreamDir);
+    git(["tag", "20240411"], upstreamDir);
+
+    // C1 (HEAD): Head Blocker (shares anchor with Head Waiting) + Head Waiting (longer, stays unlaunched while Head Blocker runs)
+    writeFileSync(
+      join(upstreamDir, "src", "riscv-unprivileged.adoc"),
+      [
+        "= RISC-V Unprivileged Specification",
+        "",
+        "== Head Blocker",
+        "",
+        "Shared anchor paragraph across blocker and waiting chapters.",
+        "",
+        "== Head Waiting",
+        "",
+        "Shared anchor paragraph across blocker and waiting chapters.",
+        "",
+        "The privileged architecture defines precise trap delegation rules across supervisor and machine privilege modes during stage alpha processing.",
+      ].join("\n"),
+      "utf8",
+    );
+    git(["add", "-A"], upstreamDir);
+    git(["commit", "-m", "feat: commit 1 head"], upstreamDir);
+
+    initGitRepo(dataDir);
+    mkdirSync(join(dataDir, "manifests"), { recursive: true });
+    writeFileSync(join(dataDir, "GLOSSARY.md"), "# Glossary\n", "utf8");
+    writeFileSync(
+      join(dataDir, "manifests", "index.json"),
+      JSON.stringify({
+        upstream_repo: upstreamDir,
+        baseline_cutoff: "2020-01-01",
+        last_synced_sha: null,
+        known_tags: {},
+        commits: [],
+      }),
+      "utf8",
+    );
+    git(["add", "-A"], dataDir);
+    git(["commit", "-m", "chore: init"], dataDir);
+
+    let releaseBlocker: (() => void) | undefined;
+    const blockerBarrier = new Promise<void>((resolve) => {
+      releaseBlocker = resolve;
+    });
+
+    const events: string[] = [];
+    const promptsByChapter = new Map<string, string>();
+    let oldDisjointRanWhileBlockerHeld = false;
+    let blockerDone = false;
+
+    setGenerateObjectForTest((async (opts: { prompt: string }) => {
+      const heading = matchPromptChapterHeading(opts.prompt)?.[1] ?? "unknown";
+      events.push(`enter:${heading}`);
+      promptsByChapter.set(heading, opts.prompt);
+
+      if (heading === "Old Disjoint") {
+        if (!blockerDone) {
+          oldDisjointRanWhileBlockerHeld = true;
+        }
+        releaseBlocker?.();
+      } else if (heading === "Head Blocker") {
+        await blockerBarrier;
+        blockerDone = true;
+      }
+
+      const matches = [
+        ...opts.prompt.matchAll(/<unit id="([0-9a-f]{32})" kind="([^"]+)">\n([\s\S]*?)\n<\/unit>/g),
+      ];
+      events.push(`finish:${heading}`);
+      return {
+        object: {
+          translations: matches.map(([, id, kind, en]) => {
+            if (kind === "heading") return { unit_id: id, zh: `标题 ${en}` };
+            if (en.includes("stage alpha processing")) {
+              return { unit_id: id, zh: "特权架构在阶段 Alpha 处理期间定义了跨监督与机器模式的精确陷阱委派规则。" };
+            }
+            if (en.includes("stage beta processing")) {
+              return { unit_id: id, zh: "特权架构在阶段 Beta 处理期间定义了跨监督与机器模式的精确陷阱委派规则。" };
+            }
+            return { unit_id: id, zh: `[ZH] ${en}` };
+          }),
+        },
+      } as never;
+    }) as never);
+
+    const res = await runSync({
+      upstreamUrlOrPath: upstreamDir,
+      dataDir,
+      provider: "google",
+      llmConcurrency: 4,
+    });
+
+    expect(res.hasRemaining).toBe(false);
+    expect(oldDisjointRanWhileBlockerHeld).toBe(true);
+    expect(events.indexOf("finish:Head Blocker")).toBeLessThan(events.indexOf("enter:Head Waiting"));
+    expect(events.indexOf("finish:Head Waiting")).toBeLessThan(
+      events.indexOf("enter:Old Waiting Specification"),
+    );
+
+    const oldWaitingPrompt = promptsByChapter.get("Old Waiting Specification")!;
+    expect(oldWaitingPrompt).toContain("<translation_reference");
+    expect(oldWaitingPrompt).toContain(
+      "<reference_translation>\n特权架构在阶段 Alpha 处理期间定义了跨监督与机器模式的精确陷阱委派规则。\n</reference_translation>",
+    );
+    expect((await validateDataRepo(dataDir)).ok).toBe(true);
+  });
+
+  it("unblocks lower-priority snapshot neighbors cleanly without deadlocking when a HEAD page fails under failFast=false", async () => {
+    const upstreamDir = makeTempDir("riscv-xsnap-fail-up-");
+    const dataDir = makeTempDir("riscv-xsnap-fail-data-");
+
+    initGitRepo(upstreamDir);
+    mkdirSync(join(upstreamDir, "src"), { recursive: true });
+
+    // C0 (20240411)
+    writeFileSync(
+      join(upstreamDir, "src", "riscv-unprivileged.adoc"),
+      [
+        "= RISC-V Unprivileged Specification",
+        "",
+        "== Failing Architecture Guide Specification Part Zero",
+        "",
+        "In RV64I systems, register `x1` stores the return address for standard procedure calls during stage 0 execution.",
+      ].join("\n"),
+      "utf8",
+    );
+    git(["add", "-A"], upstreamDir);
+    git(["commit", "-m", "feat: commit 0"], upstreamDir);
+    git(["tag", "20240411"], upstreamDir);
+
+    // C1 (HEAD)
+    writeFileSync(
+      join(upstreamDir, "src", "riscv-unprivileged.adoc"),
+      [
+        "= RISC-V Unprivileged Specification",
+        "",
+        "== Failing Architecture Guide Specification Part One",
+        "",
+        "In RV64I systems, register `x1` stores the return address for standard procedure calls during stage 1 execution.",
+      ].join("\n"),
+      "utf8",
+    );
+    git(["add", "-A"], upstreamDir);
+    git(["commit", "-m", "feat: commit 1 head"], upstreamDir);
+
+    initGitRepo(dataDir);
+    mkdirSync(join(dataDir, "manifests"), { recursive: true });
+    writeFileSync(join(dataDir, "GLOSSARY.md"), "# Glossary\n", "utf8");
+    writeFileSync(
+      join(dataDir, "manifests", "index.json"),
+      JSON.stringify({
+        upstream_repo: upstreamDir,
+        baseline_cutoff: "2020-01-01",
+        last_synced_sha: null,
+        known_tags: {},
+        commits: [],
+      }),
+      "utf8",
+    );
+    git(["add", "-A"], dataDir);
+    git(["commit", "-m", "chore: init"], dataDir);
+
+    const attemptedChapters: string[] = [];
+    setGenerateObjectForTest((async (opts: { prompt: string }) => {
+      const heading = matchPromptChapterHeading(opts.prompt)?.[1] ?? "unknown";
+      attemptedChapters.push(heading);
+      if (heading === "Failing Architecture Guide Specification Part One") {
+        throw new Error("simulated stage 1 outage");
+      }
+      const matches = [
+        ...opts.prompt.matchAll(/<unit id="([0-9a-f]{32})" kind="([^"]+)">\n([\s\S]*?)\n<\/unit>/g),
+      ];
+      return {
+        object: {
+          translations: matches.map(([, id, kind, en]) => ({
+            unit_id: id,
+            zh: kind === "heading" ? `标题 ${en}` : `[ZH] ${en}`,
+          })),
+        },
+      } as never;
+    }) as never);
+
+    const res = await runSync({
+      upstreamUrlOrPath: upstreamDir,
+      dataDir,
+      provider: "google",
+      llmConcurrency: 2,
+      failFast: false,
+    });
+
+    expect(res.failedPages).toBe(1);
+    expect(res.hasRemaining).toBe(true);
+    expect(res.translatedUnits).toBe(2);
+    expect(attemptedChapters).toEqual([
+      "Failing Architecture Guide Specification Part One",
+      "Failing Architecture Guide Specification Part Zero",
+    ]);
   });
 });

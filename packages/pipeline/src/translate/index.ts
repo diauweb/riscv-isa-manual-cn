@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { createAnthropic } from "@ai-sdk/anthropic";
 import { createDeepSeek } from "@ai-sdk/deepseek";
 import { createGoogleGenerativeAI } from "@ai-sdk/google";
@@ -11,8 +13,10 @@ import {
   RetryError,
   streamText,
   type LanguageModel,
+  type LanguageModelUsage,
 } from "ai";
 import { diffWords } from "diff";
+import { parseOptionalReasoningEffort } from "../config.ts";
 import {
   DEFAULT_AI_MAX_INPUT_TOKENS,
   DEFAULT_AI_MAX_OUTPUT_TOKENS,
@@ -20,7 +24,13 @@ import {
   type ReasoningEffort,
 } from "../env-keys.ts";
 import { isVerbose, vlog } from "../log.ts";
-import { extractRiscvMacroTokens, stripHeadingMarkers } from "../parser/index.ts";
+import {
+  extractRiscvMacroTokens,
+  hasOuterBookTitleQuotes,
+  splitVerbatimFences,
+  stripHeadingMarkers,
+  stripOuterBookTitleQuotes,
+} from "../parser/index.ts";
 import { LangSmithBatchTrace, resolveLangSmithConfig } from "./langsmith.ts";
 
 export { REASONING_EFFORT_VALUES, type ReasoningEffort } from "../env-keys.ts";
@@ -41,8 +51,8 @@ export interface TranslationTarget {
   unit_id: string;
   en: string;
   kind: BlockKind;
-  prev_en?: string;
-  prev_zh?: string;
+  ref_en?: string;
+  ref_zh?: string;
 }
 
 export interface LlmCallProgressEvent {
@@ -69,6 +79,8 @@ export interface LlmCallProgressEvent {
 
 export interface TranslateChapterBatchOptions {
   glossaryMarkdown: string;
+  /** Optional override for colocated `STANDARDS.md` rules (defaults to reading `./STANDARDS.md`). */
+  standardsMarkdown?: string;
   chapterTitle: string;
   chapterBlocks: ChapterContextBlock[];
   targets: TranslationTarget[];
@@ -228,7 +240,6 @@ interface FetchObserver {
   onRequestStart?: () => void;
   onHeadersReceived?: () => void;
   tapOpenAiReasoning?: (delta: string) => void;
-  omitTemperature?: boolean;
 }
 
 function createStreamingTokenEstimator() {
@@ -300,6 +311,17 @@ function normalizeUsage(
     ? raw.totalTokens
     : promptTokens + completionTokens;
   return { promptTokens, completionTokens, totalTokens };
+}
+
+function fromAiSdkUsage(
+  usage: LanguageModelUsage | undefined,
+): GenerateTranslationCallResult["usage"] {
+  if (!usage) return undefined;
+  return normalizeUsage({
+    promptTokens: usage.inputTokens ?? Number.NaN,
+    completionTokens: usage.outputTokens ?? Number.NaN,
+    totalTokens: usage.totalTokens ?? Number.NaN,
+  });
 }
 
 async function runGenerateCall(
@@ -385,18 +407,18 @@ async function runGenerateCall(
       tapOpenAiReasoning: (delta) => {
         recordStreamDelta(delta);
       },
-      omitTemperature: !includeTemperature,
     };
   }
 
   try {
-    // Intentionally omit `maxTokens`: token budgets are soft caps for document/pass splitting guidance only, never enforced in the AI API call.
+    // Intentionally omit `maxOutputTokens`: token budgets are soft caps for document/pass splitting guidance only, never enforced in the AI API call.
     const stream = streamText({
       model: opts.model,
       ...(includeTemperature ? { temperature: 0 } : {}),
+      ...(opts.reasoningEffort ? { reasoning: opts.reasoningEffort } : {}),
       ...(opts.providerOptions ? { providerOptions: opts.providerOptions as never } : {}),
       ...(opts.abortSignal ? { abortSignal: opts.abortSignal } : {}),
-      system: opts.system,
+      instructions: opts.system,
       messages: opts.messages,
       onError: () => {},
     });
@@ -407,19 +429,20 @@ async function runGenerateCall(
 
     for await (const part of stream.fullStream) {
       if (part.type === "text-delta") {
-        if (part.textDelta.length > 0) {
-          textChunks.push(part.textDelta);
-          recordStreamDelta(part.textDelta);
+        if (part.text.length > 0) {
+          textChunks.push(part.text);
+          recordStreamDelta(part.text);
         }
-      } else if (part.type === "reasoning") {
-        recordStreamDelta(part.textDelta);
-      } else if (part.type === "finish") {
-        finishReason = part.finishReason;
-        rawUsage = part.usage;
+      } else if (part.type === "reasoning-delta") {
+        recordStreamDelta(part.text);
+      } else if (part.type === "finish-step") {
         responseMeta = {
           id: part.response.id,
           modelId: part.response.modelId,
         };
+      } else if (part.type === "finish") {
+        finishReason = part.finishReason;
+        rawUsage = fromAiSdkUsage(part.totalUsage);
       } else if (part.type === "error") {
         throw part.error;
       }
@@ -467,49 +490,24 @@ function countTokens(tokens: string[]): Map<string, number> {
   return counts;
 }
 
-const INLINE_CODE_FENCE_RE = /^(-{4,}|\.{4,}|\+{4,}|`{3,})(.*)$/;
-
 function extractInlineCodeSpans(text: string): string[] {
   // Strip AsciiDoc curved quotation marks ("`...`" and '`...`', which may wrap across lines)
-  // before scanning line-by-line for verbatim fences and inline monospace (`...` / ``...``).
+  // before scanning non-fenced chunks for inline monospace (`...` / ``...``).
   const withoutCurvedQuotes = text
     .replace(/\r\n?/g, "\n")
     .replace(/"`[^`]*`"|'`[^`]*`'/g, " ");
   const spans: string[] = [];
-  let activeFence: string | null = null;
 
-  for (const rawLine of withoutCurvedQuotes.split("\n")) {
-    const trimmed = rawLine.trim();
-    if (activeFence !== null) {
-      if (
-        trimmed === activeFence ||
-        (activeFence.startsWith("`") && trimmed.startsWith(activeFence) && /^`+$/.test(trimmed))
-      ) {
-        activeFence = null;
+  for (const chunk of splitVerbatimFences(withoutCurvedQuotes)) {
+    if (chunk.fenced) continue;
+    for (const rawLine of chunk.text.split("\n")) {
+      // Ignore legacy LaTeX double-backtick quotes (``word'') before matching ``code`` or `code`,
+      // and normalize both constrained (`...`) and unconstrained (``...``) spans to `...`.
+      const line = rawLine.replace(/``[^`\n]+?''/g, " ");
+      for (const match of line.matchAll(/`{2,}([^`\n]+?)`{2,}|`([^`\n]+)`/g)) {
+        const inner = match[1] ?? match[2];
+        spans.push(`\`${inner}\``);
       }
-      continue;
-    }
-
-    const fenceMatch = INLINE_CODE_FENCE_RE.exec(trimmed);
-    if (fenceMatch) {
-      const delim = fenceMatch[1];
-      const rest = fenceMatch[2].trim();
-      if (delim.startsWith("`")) {
-        activeFence = delim.slice(0, 3);
-        continue;
-      }
-      if (rest === "") {
-        activeFence = delim;
-        continue;
-      }
-    }
-
-    // Ignore legacy LaTeX double-backtick quotes (``word'') before matching ``code`` or `code`,
-    // and normalize both constrained (`...`) and unconstrained (``...``) spans to `...`.
-    const line = rawLine.replace(/``[^`\n]+?''/g, " ");
-    for (const match of line.matchAll(/`{2,}([^`\n]+?)`{2,}|`([^`\n]+)`/g)) {
-      const inner = match[1] ?? match[2];
-      spans.push(`\`${inner}\``);
     }
   }
 
@@ -588,9 +586,12 @@ export function validateTranslationStructure(
     }
   }
 
-  // 5. Headings are stored without leading AsciiDoc '=' markers
+  // 5. Headings are stored without leading AsciiDoc '=' markers or outer Chinese book-title quotes
   if (kind === "heading" && /^=+\s+/.test(zh.trim())) {
     errors.push("Heading translation must not start with AsciiDoc '=' markers.");
+  }
+  if (kind === "heading" && hasOuterBookTitleQuotes(zh)) {
+    errors.push("Heading translation must not be wrapped in Chinese book-title quotes (《...》).");
   }
 
   return { ok: errors.length === 0, errors };
@@ -598,65 +599,13 @@ export function validateTranslationStructure(
 
 export function resolveReasoningEffort(explicit?: string): ReasoningEffort | undefined {
   if (explicit !== undefined) {
-    const normalized = explicit.trim().toLowerCase();
-    if (normalized && (REASONING_EFFORT_VALUES as readonly string[]).includes(normalized)) {
-      return normalized as ReasoningEffort;
-    }
+    const parsed = parseOptionalReasoningEffort(explicit, "AI_REASONING_EFFORT");
+    if (parsed) return parsed;
     throw new Error(
       `Invalid AI_REASONING_EFFORT value: "${explicit}". Expected one of: ${REASONING_EFFORT_VALUES.join(", ")}.`,
     );
   }
-  const raw = process.env.AI_REASONING_EFFORT?.trim();
-  if (!raw) return undefined;
-  const normalized = raw.toLowerCase();
-  if ((REASONING_EFFORT_VALUES as readonly string[]).includes(normalized)) {
-    return normalized as ReasoningEffort;
-  }
-  throw new Error(
-    `Invalid AI_REASONING_EFFORT value: "${raw}". Expected one of: ${REASONING_EFFORT_VALUES.join(", ")}.`,
-  );
-}
-
-/**
- * Maps the unified reasoning effort level to each provider SDK's `providerOptions` structure.
- */
-export function buildReasoningProviderOptions(
-  provider: Exclude<SupportedProvider, "mock">,
-  effort: ReasoningEffort | undefined,
-): Record<string, Record<string, unknown>> | undefined {
-  if (!effort) return undefined;
-  switch (provider) {
-    case "openai":
-      return { openai: { reasoningEffort: effort } };
-    case "deepseek":
-      // `@ai-sdk/openai-compatible` spreads `providerMetadata.deepseek` verbatim onto the JSON body,
-      // whereas `providerMetadata["openai-compatible"].reasoningEffort` maps cleanly to `reasoning_effort`.
-      return { "openai-compatible": { reasoningEffort: effort } };
-    case "google": {
-      const thinkingBudget = {
-        none: 0,
-        minimal: 512,
-        low: 1024,
-        medium: 8192,
-        high: 16384,
-        xhigh: 24576,
-      }[effort];
-      return { google: { thinkingConfig: { thinkingBudget } } };
-    }
-    case "anthropic": {
-      if (effort === "none") {
-        return { anthropic: { thinking: { type: "disabled" } } };
-      }
-      const budgetTokens = {
-        minimal: 1024,
-        low: 2048,
-        medium: 8192,
-        high: 16384,
-        xhigh: 32000,
-      }[effort];
-      return { anthropic: { thinking: { type: "enabled", budgetTokens } } };
-    }
-  }
+  return parseOptionalReasoningEffort(process.env.AI_REASONING_EFFORT, "AI_REASONING_EFFORT");
 }
 
 export function resolveProvider(provider?: string): SupportedProvider {
@@ -737,23 +686,7 @@ function createObservedFetch(
 ): typeof fetch {
   return (async (input, init) => {
     fetchObserver?.current?.onRequestStart?.();
-    let nextInit = init;
-    if (
-      (provider === "openai" || provider === "deepseek") &&
-      fetchObserver?.current?.omitTemperature &&
-      typeof init?.body === "string"
-    ) {
-      try {
-        const parsed = JSON.parse(init.body) as Record<string, unknown>;
-        if (parsed && typeof parsed === "object" && "temperature" in parsed) {
-          delete parsed.temperature;
-          nextInit = { ...init, body: JSON.stringify(parsed) };
-        }
-      } catch {
-        // Leave non-JSON request bodies untouched.
-      }
-    }
-    const res = await globalThis.fetch(input, nextInit);
+    const res = await globalThis.fetch(input, init);
     if (res.ok) {
       fetchObserver?.current?.onHeadersReceived?.();
     }
@@ -823,13 +756,12 @@ function getLanguageModel(
         fetch: customFetch,
       })(modelId);
     case "openai":
-      // `compatibility: "strict"` enables `stream_options: { include_usage: true }` on SSE streams
-      // even when a custom `baseURL` is configured, so exact prompt/completion token usage is reported.
+      // Use Chat Completions (`.chat`) so custom `OPENAI_BASE_URL` / `AI_BASE_URL` gateways
+      // receive `chat.completions` + `stream_options: { include_usage: true }`.
       return createOpenAI({
         ...(effectiveBaseUrl ? { baseURL: effectiveBaseUrl } : {}),
-        compatibility: "strict",
         fetch: customFetch,
-      })(modelId);
+      }).chat(modelId);
     case "anthropic":
       return createAnthropic({
         ...(effectiveBaseUrl ? { baseURL: effectiveBaseUrl } : {}),
@@ -979,8 +911,8 @@ function mockTranslateUnit(target: TranslationTarget): string {
   return `[ZH] ${text}`;
 }
 
-function formatWordDiff(prevEn: string, currEn: string): string {
-  const parts = diffWords(prevEn, currEn);
+function formatWordDiff(refEn: string, currEn: string): string {
+  const parts = diffWords(refEn, currEn);
   return parts
     .map((part) => {
       if (part.added) return `{+${part.value}+}`;
@@ -1029,21 +961,116 @@ function resolveTokenBudget(
   return fallback;
 }
 
-function buildSystemPrompt(glossaryMarkdown: string): string {
+const STANDARDS_MARKDOWN_PATH = fileURLToPath(new URL("./STANDARDS.md", import.meta.url));
+let cachedDefaultStandardsMarkdown: string | undefined;
+
+function getDefaultStandardsMarkdown(): string {
+  if (cachedDefaultStandardsMarkdown === undefined) {
+    cachedDefaultStandardsMarkdown = readFileSync(STANDARDS_MARKDOWN_PATH, "utf8");
+  }
+  return cachedDefaultStandardsMarkdown;
+}
+
+function isTableSeparatorLine(trimmedLine: string): boolean {
+  if (!trimmedLine.includes("|")) return false;
+  const stripped = trimmedLine.replace(/^\|/, "").replace(/\|$/, "");
+  const cells = stripped.split("|").map((c) => c.trim());
+  return cells.length > 0 && cells.every((c) => /^:?-{1,}:?$/.test(c));
+}
+
+function isHorizontalRuleLine(trimmedLine: string): boolean {
+  return /^(?:-\s*){3,}$|^(?:\*\s*){3,}$|^(?:_\s*){3,}$/.test(trimmedLine);
+}
+
+/**
+ * Returns true when `glossaryMarkdown` contains active terminology overrides or notes
+ * beyond HTML comments, blank lines, ATX headings, horizontal rules, or empty Markdown
+ * table header/separator skeletons without data rows.
+ */
+export function hasActiveGlossaryContent(glossaryMarkdown: string): boolean {
+  const withoutComments = glossaryMarkdown
+    .replace(/<!--[\s\S]*?-->/g, "")
+    .replace(/\r\n?/g, "\n");
+  const lines = withoutComments.split("\n").map((l) => l.trim());
+
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i];
+    if (line.length === 0) {
+      i++;
+      continue;
+    }
+    if (/^#{1,6}(?:\s|$)/.test(line)) {
+      i++;
+      continue;
+    }
+    if (isHorizontalRuleLine(line)) {
+      i++;
+      continue;
+    }
+    if (line.includes("|") && i + 1 < lines.length && isTableSeparatorLine(lines[i + 1])) {
+      i += 2;
+      while (i < lines.length && lines[i].length > 0 && lines[i].includes("|")) {
+        if (!isTableSeparatorLine(lines[i]) && lines[i].replace(/\|/g, "").trim().length > 0) {
+          return true;
+        }
+        i++;
+      }
+      continue;
+    }
+    if (
+      isTableSeparatorLine(line) ||
+      (line.includes("|") && line.replace(/\|/g, "").trim().length === 0)
+    ) {
+      i++;
+      continue;
+    }
+    return true;
+  }
+
+  return false;
+}
+
+export function buildSystemPrompt(glossaryMarkdown: string, standardsMarkdown?: string): string {
+  const resolvedStandards = (standardsMarkdown ?? getDefaultStandardsMarkdown()).trim();
+  const hasStandards = resolvedStandards.length > 0;
+  const hasGlossary = hasActiveGlossaryContent(glossaryMarkdown);
+  const trimmedGlossary = glossaryMarkdown.trim();
+
+  const ruleInstructions: string[] = [];
+  if (hasStandards && hasGlossary) {
+    ruleInstructions.push(
+      "Follow the authoritative translation standards and rules in STANDARDS.md below strictly. GLOSSARY.md defines project-specific terminology overrides and inconsistency resolutions that take precedence over STANDARDS.md.",
+    );
+  } else if (hasStandards) {
+    ruleInstructions.push(
+      "Follow the authoritative translation standards and rules in STANDARDS.md below strictly.",
+    );
+  } else if (hasGlossary) {
+    ruleInstructions.push(
+      "Follow the authoritative terminology and rules in GLOSSARY.md below strictly.",
+    );
+  }
+
+  const ruleBlocks: string[] = [];
+  if (hasStandards) {
+    ruleBlocks.push(`<rule_file name="STANDARDS.md">\n${resolvedStandards}\n</rule_file>`);
+  }
+  if (hasGlossary) {
+    ruleBlocks.push(`<rule_file name="GLOSSARY.md">\n${trimmedGlossary}\n</rule_file>`);
+  }
+
   return [
     "You are translating the official RISC-V Instruction Set Manual into Simplified Chinese.",
-    "Follow the authoritative terminology and rules in GLOSSARY.md below strictly.",
+    ...ruleInstructions,
     "Preserve all AsciiDoc structure, inline code backticks (`...`), cross-references (<<...>>), math (stem:[...], latexmath:[...]), RISC-V custom inline macros (insn:...[], csr:...[], ext:...[], extlink:...[], insnlink:...[], qty:...[]; normalize legacy inst:...[] to insn:...[], and never wrap these macros in backticks), and numeric/hex literals exactly.",
     "When _..._, *...*, or [#id]#...# touches Chinese characters without spaces, use unconstrained double delimiters (__...__, **...**, [#id]##...##); translate AsciiDoc curved quotes (\"`...`\", '`...`') into Chinese quotation marks (“...”, ‘...’) without inner backticks (never write “`...`”).",
     "Keep all Arabic numerals (e.g., 0, 1, 2, 32) as digits; do not convert them into Chinese numerals (e.g., 一, 二, 两) or Unicode superscripts.",
-    "Heading units contain plain title text without leading `= `/`== ` markers; do NOT add leading `=` markers to heading translations.",
+    "Heading units contain plain title text without leading `= `/`== ` markers; do NOT add leading `=` markers or wrap standalone headings/volume titles in Chinese book-title quotes (《...》).",
     "Unwrapped text outside <unit> is read-only chapter context (already-translated blocks appear as English followed by their Simplified Chinese translation); translate ONLY <unit> blocks and output ONLY Simplified Chinese.",
-    "When a <change_history unit_id=\"...\"> block (<diff> and <previous_translation>) precedes a <unit>, modify only the clauses affected by <diff> while keeping the rest of <previous_translation> intact.",
+    "When a <translation_reference unit_id=\"...\"> block (<diff> and <reference_translation>) precedes a <unit>, <diff> shows word-level additions and removals from the reference English to the current <unit>: modify only the clauses affected by <diff> and strictly match the current <unit>'s own backticks, macros, and anchor markup, while keeping unaffected clauses of <reference_translation> intact.",
     "When <target_ids> is present at the end of the user message, output translations ONLY for those listed unit IDs.",
-    "",
-    '<rule_file name="GLOSSARY.md">',
-    glossaryMarkdown.trim(),
-    "</rule_file>",
+    ...(ruleBlocks.length > 0 ? ["", ruleBlocks.join("\n\n")] : []),
     "",
     'Output ONLY translated <translation id="...">...</translation> blocks (one per target <unit>), with raw AsciiDoc inside each block and no outer prose or markdown code fences:',
     '<translation id="...">',
@@ -1054,15 +1081,15 @@ function buildSystemPrompt(glossaryMarkdown: string): string {
 
 function formatTargetBlock(target: TranslationTarget): string {
   const lines: string[] = [];
-  if (target.prev_en !== undefined && target.prev_zh !== undefined) {
-    lines.push(`<change_history unit_id="${target.unit_id}">`);
+  if (target.ref_en !== undefined && target.ref_zh !== undefined) {
+    lines.push(`<translation_reference unit_id="${target.unit_id}">`);
     lines.push("<diff>");
-    lines.push(formatWordDiff(target.prev_en, target.en));
+    lines.push(formatWordDiff(target.ref_en, target.en));
     lines.push("</diff>");
-    lines.push("<previous_translation>");
-    lines.push(target.prev_zh);
-    lines.push("</previous_translation>");
-    lines.push("</change_history>");
+    lines.push("<reference_translation>");
+    lines.push(target.ref_zh);
+    lines.push("</reference_translation>");
+    lines.push("</translation_reference>");
   }
   lines.push(`<unit id="${target.unit_id}" kind="${target.kind}">`);
   lines.push(target.en);
@@ -1328,7 +1355,7 @@ export async function translateChapterBatch(
     DEFAULT_MAX_OUTPUT_TOKENS,
   );
 
-  const systemPrompt = buildSystemPrompt(opts.glossaryMarkdown);
+  const systemPrompt = buildSystemPrompt(opts.glossaryMarkdown, opts.standardsMarkdown);
   const systemTokens = estimateTokens(systemPrompt);
   const bodyBudget = Math.max(256, maxInputTokens - systemTokens - 320);
 
@@ -1382,7 +1409,10 @@ export async function translateChapterBatch(
       const estimator = createStreamingTokenEstimator();
       for (const target of passes[passIdx]) {
         const rawZh = mockTranslateUnit(target);
-        const zh = target.kind === "heading" ? stripHeadingMarkers(rawZh) : rawZh;
+        const zh =
+          target.kind === "heading"
+            ? stripOuterBookTitleQuotes(stripHeadingMarkers(rawZh))
+            : rawZh;
         const validation = validateTranslationStructure(target.en, zh, target.kind);
         if (!validation.ok) {
           throw new Error(
@@ -1412,7 +1442,6 @@ export async function translateChapterBatch(
   }
 
   const effectiveBaseUrl = resolveBaseUrl(provider, opts.baseUrl);
-  const providerOptions = buildReasoningProviderOptions(provider, reasoningEffort);
   const fetchObserver: { current?: FetchObserver } = {};
   const languageModel = getLanguageModel(provider, modelId, effectiveBaseUrl, fetchObserver);
   const langsmithConfig = resolveLangSmithConfig();
@@ -1504,7 +1533,6 @@ export async function translateChapterBatch(
                 messages: turnMessages,
                 prompt: turnMessages[turnMessages.length - 1].content,
                 reasoningEffort,
-                providerOptions,
                 abortSignal: opts.abortSignal,
                 onHeadersReceived: () => {
                   opts.onLlmProgress?.({
@@ -1559,11 +1587,12 @@ export async function translateChapterBatch(
               const parsed = parseUnitFenceResult(err.text);
               if (parsed.translations.length > 0) {
                 wasSalvagedTruncation = true;
-                const exactInput = Number.isFinite(err.usage?.promptTokens);
-                const inputTokens = exactInput ? err.usage!.promptTokens : estimatedInputTokens;
-                const exactOutput = Number.isFinite(err.usage?.completionTokens);
+                const salvageUsage = fromAiSdkUsage(err.usage);
+                const exactInput = Number.isFinite(salvageUsage?.promptTokens);
+                const inputTokens = exactInput ? salvageUsage!.promptTokens : estimatedInputTokens;
+                const exactOutput = Number.isFinite(salvageUsage?.completionTokens);
                 const outputTokens = exactOutput
-                  ? err.usage!.completionTokens
+                  ? salvageUsage!.completionTokens
                   : estimateTokens(err.text);
                 response = {
                   object: { translations: parsed.translations },
@@ -1575,7 +1604,7 @@ export async function translateChapterBatch(
                   genMs: 0,
                   hasTrailingUnclosedUnit: parsed.hasTrailingUnclosedUnit,
                   finishReason: err.finishReason ?? "length",
-                  usage: normalizeUsage(err.usage),
+                  usage: normalizeUsage(salvageUsage),
                   response: err.response,
                 };
                 opts.onLlmProgress?.({
@@ -1641,7 +1670,10 @@ export async function translateChapterBatch(
               continue;
             }
 
-            const zh = target.kind === "heading" ? stripHeadingMarkers(rawZh) : rawZh;
+            const zh =
+              target.kind === "heading"
+                ? stripOuterBookTitleQuotes(stripHeadingMarkers(rawZh))
+                : rawZh;
             const check = validateTranslationStructure(target.en, zh, target.kind);
             if (!check.ok) {
               if (isVerbose(3)) {

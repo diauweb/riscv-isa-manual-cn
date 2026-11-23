@@ -1,8 +1,9 @@
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import {
   ManifestIndexSchema,
+  type BlockKind,
   type BlockRef,
   type ChapterManifest,
   type ChapterNode,
@@ -12,7 +13,13 @@ import {
   type UnitToml,
   type UntranslatableBlockKind,
 } from "@riscv-cn/schema";
-import { classifyUpstreamTags, diffSnapshots, type SnapshotInput } from "../diff/index.ts";
+import {
+  classifyUpstreamTags,
+  diffSnapshots,
+  tokenizeText,
+  tokenJaccard,
+  type SnapshotInput,
+} from "../diff/index.ts";
 import { isCiEnv } from "../config.ts";
 import { DEFAULT_AI_CONCURRENCY, type ReasoningEffort } from "../env-keys.ts";
 import { runGit, runGitOrThrow } from "../git.ts";
@@ -179,23 +186,8 @@ function writeUnitToml(dataDir: string, unit: UnitToml): void {
 
 function walkTomlFiles(dir: string): string[] {
   if (!existsSync(dir)) return [];
-  const results: string[] = [];
-  const stack = [dir];
-  while (stack.length > 0) {
-    const current = stack.pop()!;
-    const entries = readdirSync(current, { withFileTypes: true }).sort((a, b) =>
-      a.name.localeCompare(b.name),
-    );
-    for (const entry of entries) {
-      const fullPath = join(current, entry.name);
-      if (entry.isDirectory()) {
-        stack.push(fullPath);
-      } else if (entry.isFile() && entry.name.endsWith(".toml")) {
-        results.push(fullPath);
-      }
-    }
-  }
-  return results;
+  const glob = new Bun.Glob("**/*.toml");
+  return Array.from(glob.scanSync({ cwd: dir, onlyFiles: true }), (rel) => join(dir, rel)).sort();
 }
 
 function isUnitTranslated(unit: UnitToml): boolean {
@@ -231,12 +223,34 @@ async function scanUnitStates(dataDir: string, jobs: number): Promise<ScannedUni
   return { onDiskUnitIds, translatedUnitIds, stubUnitsById, unitCache };
 }
 
+function linkUnitNeighbors(
+  unitNeighbors: Map<string, Set<string>>,
+  unitA: string,
+  unitB: string,
+): void {
+  if (!unitA || !unitB || unitA === unitB) return;
+  let neighborsA = unitNeighbors.get(unitA);
+  if (!neighborsA) {
+    neighborsA = new Set<string>();
+    unitNeighbors.set(unitA, neighborsA);
+  }
+  neighborsA.add(unitB);
+
+  let neighborsB = unitNeighbors.get(unitB);
+  if (!neighborsB) {
+    neighborsB = new Set<string>();
+    unitNeighbors.set(unitB, neighborsB);
+  }
+  neighborsB.add(unitA);
+}
+
 function recordSnapshotMissingAndPrev(
   snap: HydratedSnapshot,
   existingUnitIds: Set<string>,
   missingBySnapshot: Map<string, Set<string>>,
   allMissingIds: Set<string>,
   prevUnitById: Map<string, string>,
+  unitNeighbors: Map<string, Set<string>>,
 ): void {
   let snapMissing = missingBySnapshot.get(snap.sha);
   const addMissing = (unitId: string) => {
@@ -252,8 +266,11 @@ function recordSnapshotMissingAndPrev(
   for (const vol of snap.volumes) {
     if (vol.title_unit_id) {
       addMissing(vol.title_unit_id);
-      if (vol.title_prev_unit_id && !prevUnitById.has(vol.title_unit_id)) {
-        prevUnitById.set(vol.title_unit_id, vol.title_prev_unit_id);
+      if (vol.title_prev_unit_id) {
+        if (!prevUnitById.has(vol.title_unit_id)) {
+          prevUnitById.set(vol.title_unit_id, vol.title_prev_unit_id);
+        }
+        linkUnitNeighbors(unitNeighbors, vol.title_unit_id, vol.title_prev_unit_id);
       }
     }
     for (const chap of vol.chapters) {
@@ -261,14 +278,20 @@ function recordSnapshotMissingAndPrev(
       for (const sec of chap.sections) {
         if (sec.heading_unit_id) {
           addMissing(sec.heading_unit_id);
-          if (sec.heading_prev_unit_id && !prevUnitById.has(sec.heading_unit_id)) {
-            prevUnitById.set(sec.heading_unit_id, sec.heading_prev_unit_id);
+          if (sec.heading_prev_unit_id) {
+            if (!prevUnitById.has(sec.heading_unit_id)) {
+              prevUnitById.set(sec.heading_unit_id, sec.heading_prev_unit_id);
+            }
+            linkUnitNeighbors(unitNeighbors, sec.heading_unit_id, sec.heading_prev_unit_id);
           }
         }
         for (const b of sec.blocks) {
           addMissing(b.unit_id);
-          if (b.prev_unit_id && !prevUnitById.has(b.unit_id)) {
-            prevUnitById.set(b.unit_id, b.prev_unit_id);
+          if (b.prev_unit_id) {
+            if (!prevUnitById.has(b.unit_id)) {
+              prevUnitById.set(b.unit_id, b.prev_unit_id);
+            }
+            linkUnitNeighbors(unitNeighbors, b.unit_id, b.prev_unit_id);
           }
         }
       }
@@ -285,10 +308,12 @@ function scanSnapshotMetadata(
   missingBySnapshot: Map<string, Set<string>>;
   allMissingIds: Set<string>;
   prevUnitById: Map<string, string>;
+  unitNeighbors: Map<string, Set<string>>;
 } {
   const missingBySnapshot = new Map<string, Set<string>>();
   const allMissingIds = new Set<string>();
   const prevUnitById = new Map<string, string>();
+  const unitNeighbors = new Map<string, Set<string>>();
   const chapterUnitIdsCache = new Map<string, string[]>();
 
   for (const entry of commits) {
@@ -310,8 +335,11 @@ function scanSnapshotMetadata(
     for (const vol of snap.volumes) {
       if (vol.title_unit_id) {
         addMissing(vol.title_unit_id);
-        if (vol.title_prev_unit_id && !prevUnitById.has(vol.title_unit_id)) {
-          prevUnitById.set(vol.title_unit_id, vol.title_prev_unit_id);
+        if (vol.title_prev_unit_id) {
+          if (!prevUnitById.has(vol.title_unit_id)) {
+            prevUnitById.set(vol.title_unit_id, vol.title_prev_unit_id);
+          }
+          linkUnitNeighbors(unitNeighbors, vol.title_unit_id, vol.title_prev_unit_id);
         }
       }
       for (const chapRef of vol.chapters) {
@@ -328,12 +356,15 @@ function scanSnapshotMetadata(
     }
 
     for (const chg of snap.changes) {
-      if (chg.prev_unit_id && !prevUnitById.has(chg.unit_id)) {
-        prevUnitById.set(chg.unit_id, chg.prev_unit_id);
+      if (chg.prev_unit_id) {
+        if (!prevUnitById.has(chg.unit_id)) {
+          prevUnitById.set(chg.unit_id, chg.prev_unit_id);
+        }
+        linkUnitNeighbors(unitNeighbors, chg.unit_id, chg.prev_unit_id);
       }
     }
   }
-  return { missingBySnapshot, allMissingIds, prevUnitById };
+  return { missingBySnapshot, allMissingIds, prevUnitById, unitNeighbors };
 }
 
 async function reconstructSnapshotInput(
@@ -548,7 +579,7 @@ export async function runSync(options: RunSyncOptions): Promise<RunSyncResult> {
     options.dataDir,
     jobs,
   );
-  const { missingBySnapshot, allMissingIds, prevUnitById } = scanSnapshotMetadata(
+  const { missingBySnapshot, allMissingIds, prevUnitById, unitNeighbors } = scanSnapshotMetadata(
     options.dataDir,
     manifestIndex.commits,
     translatedUnitIds,
@@ -589,6 +620,88 @@ export async function runSync(options: RunSyncOptions): Promise<RunSyncResult> {
     translatedUnitIds.add(unit.unit_id);
     unitCache.set(unit.unit_id, unit);
     allMissingIds.delete(unit.unit_id);
+  };
+  const REFERENCE_MAX_DEPTH = 10;
+  const resolveReferenceUnit = (
+    targetUnitId: string,
+    targetKind: BlockKind,
+    targetEn: string,
+    immediatePrevId?: string,
+  ): { refEn: string; refZh: string } | undefined => {
+    const minSimilarity = 0.65;
+    const visited = new Set<string>([targetUnitId]);
+    const queue: Array<{ unitId: string; depth: number }> = [];
+    const enqueue = (unitId: string | undefined, depth: number) => {
+      if (!unitId || visited.has(unitId) || depth > REFERENCE_MAX_DEPTH) return;
+      visited.add(unitId);
+      queue.push({ unitId, depth });
+    };
+
+    enqueue(immediatePrevId, 1);
+    const directNeighbors = unitNeighbors.get(targetUnitId);
+    if (directNeighbors) {
+      for (const neighborId of directNeighbors) {
+        enqueue(neighborId, 1);
+      }
+    }
+
+    if (queue.length === 0) return undefined;
+
+    const targetTokens = tokenizeText(targetEn);
+    const candidates: Array<{
+      en: string;
+      zh: string;
+      status: "approved" | "machine";
+      depth: number;
+      similarity: number;
+    }> = [];
+
+    for (let head = 0; head < queue.length; head++) {
+      const { unitId, depth } = queue[head];
+      const candidate = loadUnit(unitId);
+      if (
+        candidate &&
+        candidate.translatable &&
+        candidate.status !== "untranslated" &&
+        candidate.kind === targetKind
+      ) {
+        const similarity = tokenJaccard(candidate.en, targetTokens);
+        if (similarity >= minSimilarity) {
+          candidates.push({
+            en: candidate.en,
+            zh: candidate.zh,
+            status: candidate.status,
+            depth,
+            similarity,
+          });
+        }
+      }
+
+      if (depth < REFERENCE_MAX_DEPTH) {
+        enqueue(prevUnitById.get(unitId), depth + 1);
+        const neighbors = unitNeighbors.get(unitId);
+        if (neighbors) {
+          for (const nextId of neighbors) {
+            enqueue(nextId, depth + 1);
+          }
+        }
+      }
+    }
+
+    if (candidates.length === 0) return undefined;
+
+    candidates.sort((a, b) => {
+      const statusRankA = a.status === "approved" ? 0 : 1;
+      const statusRankB = b.status === "approved" ? 0 : 1;
+      if (statusRankA !== statusRankB) return statusRankA - statusRankB;
+      if (a.depth !== b.depth) return a.depth - b.depth;
+      return b.similarity - a.similarity;
+    });
+
+    return {
+      refEn: candidates[0].en,
+      refZh: candidates[0].zh,
+    };
   };
 
   let tmpRepo: string | null = null;
@@ -882,6 +995,7 @@ export async function runSync(options: RunSyncOptions): Promise<RunSyncResult> {
 
           for (const [unitId, prevId] of prevUnitMap) {
             if (!prevUnitById.has(unitId)) prevUnitById.set(unitId, prevId);
+            linkUnitNeighbors(unitNeighbors, unitId, prevId);
           }
 
           for (const [, unit] of currentSnapshot.units) {
@@ -913,6 +1027,7 @@ export async function runSync(options: RunSyncOptions): Promise<RunSyncResult> {
             missingBySnapshot,
             allMissingIds,
             prevUnitById,
+            unitNeighbors,
           );
 
           manifestIndex.commits.push({
@@ -1076,32 +1191,492 @@ export async function runSync(options: RunSyncOptions): Promise<RunSyncResult> {
 
     const failedUnitIds = new Set<string>();
     let failedPages = 0;
-    let completedPagesAcrossSnapshots = 0;
+    let completedPages = 0;
     let knownTotalPages = 0;
 
-    try {
-      snapshotLoop: for (const sha of orderedShas) {
-        if (allMissingIds.size === 0) break;
-        const missingInSnap = missingBySnapshot.get(sha);
-        if (!missingInSnap) continue;
+    interface PendingPage {
+      snapRank: number;
+      chap: ChapterNode;
+      orderedRefs: BlockRef[];
+      docOrder: number;
+    }
 
-        let needsAnyInSnap = false;
+    const countUntranslatedPageStats = (
+      orderedRefs: BlockRef[],
+    ): { untranslatedChars: number; pendingCount: number } => {
+      let untranslatedChars = 0;
+      let pendingCount = 0;
+      for (const ref of orderedRefs) {
+        if (translatedUnitIds.has(ref.unit_id) || failedUnitIds.has(ref.unit_id)) continue;
+        const extracted = extractedUnitsById.get(ref.unit_id);
+        if (!extracted || !extracted.translatable) continue;
+        untranslatedChars += extracted.en.length;
+        pendingCount++;
+      }
+      return { untranslatedChars, pendingCount };
+    };
+
+    const unitOwnerRank = new Map<string, number>();
+    const neighborClosureCache = new Map<string, readonly string[]>();
+    const getNeighborClosure = (unitId: string, immediatePrevId?: string): readonly string[] => {
+      const canUseCache =
+        !immediatePrevId ||
+        immediatePrevId === unitId ||
+        Boolean(unitNeighbors.get(unitId)?.has(immediatePrevId));
+      if (canUseCache) {
+        const cached = neighborClosureCache.get(unitId);
+        if (cached) return cached;
+      }
+
+      const visited = new Set<string>([unitId]);
+      const queue: Array<{ id: string; depth: number }> = [];
+      const enqueue = (id: string | undefined, depth: number) => {
+        if (!id || visited.has(id) || depth > REFERENCE_MAX_DEPTH) return;
+        visited.add(id);
+        queue.push({ id, depth });
+      };
+
+      if (immediatePrevId) enqueue(immediatePrevId, 1);
+      enqueue(prevUnitById.get(unitId), 1);
+      const direct = unitNeighbors.get(unitId);
+      if (direct) {
+        for (const nb of direct) enqueue(nb, 1);
+      }
+
+      for (let head = 0; head < queue.length; head++) {
+        const { id, depth } = queue[head];
+        if (depth >= REFERENCE_MAX_DEPTH) continue;
+        enqueue(prevUnitById.get(id), depth + 1);
+        const nextNbs = unitNeighbors.get(id);
+        if (nextNbs) {
+          for (const nb of nextNbs) enqueue(nb, depth + 1);
+        }
+      }
+
+      const result = queue.map((q) => q.id);
+      if (canUseCache) {
+        neighborClosureCache.set(unitId, result);
+      }
+      return result;
+    };
+
+    const inFlightUnitIds = new Set<string>();
+    const inFlightTasks = new Map<number, Promise<void>>();
+    const slotOccupied = new Array<boolean>(llmConcurrency).fill(false);
+    const acquireWorkerSlot = (): number => {
+      const idx = slotOccupied.indexOf(false);
+      const chosen = idx >= 0 ? idx : 0;
+      slotOccupied[chosen] = true;
+      return chosen;
+    };
+    let nextTaskId = 0;
+    let activePassesInFlight = 0;
+    const abortController = new AbortController();
+    let fatalError: unknown = null;
+
+    let wakeResolver: (() => void) | null = null;
+    let wakePending = false;
+    const notifyScheduler = () => {
+      if (wakeResolver) {
+        const resolve = wakeResolver;
+        wakeResolver = null;
+        resolve();
+      } else {
+        wakePending = true;
+      }
+    };
+    const waitForSchedulerEvent = (): Promise<void> => {
+      if (wakePending) {
+        wakePending = false;
+        return Promise.resolve();
+      }
+      return new Promise<void>((resolve) => {
+        wakeResolver = resolve;
+      });
+    };
+
+    const hasPageConflict = (page: PendingPage): boolean => {
+      for (const ref of page.orderedRefs) {
+        if (translatedUnitIds.has(ref.unit_id) || failedUnitIds.has(ref.unit_id)) continue;
+        const extracted = extractedUnitsById.get(ref.unit_id);
+        if (!extracted || !extracted.translatable) continue;
+
+        if (inFlightUnitIds.has(ref.unit_id)) return true;
+        const ownerRank = unitOwnerRank.get(ref.unit_id);
+        if (ownerRank !== undefined && ownerRank < page.snapRank) return true;
+
+        for (const nbId of getNeighborClosure(ref.unit_id, ref.prev_unit_id)) {
+          if (translatedUnitIds.has(nbId) || failedUnitIds.has(nbId)) continue;
+          if (inFlightUnitIds.has(nbId)) return true;
+          const nbOwnerRank = unitOwnerRank.get(nbId);
+          if (nbOwnerRank !== undefined && nbOwnerRank < page.snapRank) return true;
+        }
+      }
+      return false;
+    };
+
+    const launchPageTask = (page: PendingPage, untranslatedChars: number): boolean => {
+      const { chap, orderedRefs } = page;
+      const chapterBlocks: ChapterContextBlock[] = [];
+      const pendingRefs: Array<{ ref: BlockRef; extracted: ExtractedUnit }> = [];
+
+      for (const ref of orderedRefs) {
+        const existingToml = loadUnit(ref.unit_id);
+        if (existingToml && isUnitTranslated(existingToml)) {
+          chapterBlocks.push(
+            existingToml.translatable
+              ? {
+                  unit_id: existingToml.unit_id,
+                  kind: existingToml.kind,
+                  en: existingToml.en,
+                  zh: existingToml.zh,
+                  status: existingToml.status,
+                }
+              : {
+                  unit_id: existingToml.unit_id,
+                  kind: existingToml.kind,
+                  en: existingToml.en,
+                },
+          );
+          continue;
+        }
+
+        const extracted = extractedUnitsById.get(ref.unit_id);
+        if (!extracted) continue;
+
+        if (!extracted.translatable) {
+          if (isVerbose(3)) {
+            vlog(3, `unit ${extracted.unit_id} (${extracted.kind}, non-translatable)`);
+          }
+          saveTranslatedUnit({
+            unit_id: extracted.unit_id,
+            kind: extracted.kind as UntranslatableBlockKind,
+            translatable: false,
+            en: extracted.en,
+          });
+          chapterBlocks.push({
+            unit_id: extracted.unit_id,
+            kind: extracted.kind,
+            en: extracted.en,
+          });
+          continue;
+        }
+
+        chapterBlocks.push({
+          unit_id: extracted.unit_id,
+          kind: extracted.kind,
+          en: extracted.en,
+        });
+        if (!failedUnitIds.has(ref.unit_id)) {
+          pendingRefs.push({ ref, extracted });
+        }
+      }
+
+      if (pendingRefs.length === 0) return false;
+
+      const targets: TranslationTarget[] = [];
+      for (const { ref, extracted } of pendingRefs) {
+        if (translatedUnitIds.has(extracted.unit_id)) continue;
+        const effectivePrevUnitId = ref.prev_unit_id ?? prevUnitById.get(extracted.unit_id);
+        const refUnit = resolveReferenceUnit(
+          extracted.unit_id,
+          extracted.kind,
+          extracted.en,
+          effectivePrevUnitId,
+        );
+        targets.push({
+          unit_id: extracted.unit_id,
+          en: extracted.en,
+          kind: extracted.kind,
+          ref_en: refUnit?.refEn,
+          ref_zh: refUnit?.refZh,
+        });
+      }
+
+      if (targets.length === 0) return false;
+
+      const taskId = nextTaskId++;
+      const slotIdx = acquireWorkerSlot();
+      const taskStartedAt = Date.now();
+      let slotReleased = false;
+      const releaseWorkerSlot = () => {
+        if (slotReleased) return;
+        slotReleased = true;
+        slotOccupied[slotIdx] = false;
+        translateBar.clearWorker(slotIdx);
+      };
+
+      const pendingByUnitId = new Map(
+        pendingRefs.map((entry) => [entry.extracted.unit_id, entry]),
+      );
+      for (const target of targets) {
+        inFlightUnitIds.add(target.unit_id);
+      }
+      activePassesInFlight++;
+      let passReserved = true;
+      let completedPassesInTask = 0;
+      let uncountedPassStarted = false;
+
+      translateBar.setWorker(
+        slotIdx,
+        {
+          documentTitle: chap.title_en,
+          unitCount: targets.length,
+          startedAt: taskStartedAt,
+          progress: null,
+        },
+        true,
+      );
+
+      vlog(
+        2,
+        `translate batch ${completedBatches + activePassesInFlight}: chapter="${chap.title_en}" (${targets.length} targets, ${untranslatedChars} chars, ${chapterBlocks.length} context)`,
+      );
+
+      const taskPromise = (async () => {
+        let passStartedAt = taskStartedAt;
+        let lastPassFinishEvent: LlmProgressSnapshot | null = null;
+        try {
+          await translateChapterBatch({
+            glossaryMarkdown,
+            chapterTitle: chap.title_en,
+            chapterBlocks,
+            targets,
+            provider: options.provider,
+            model: options.model,
+            baseUrl: options.baseUrl,
+            reasoningEffort: options.reasoningEffort,
+            abortSignal: abortController.signal,
+            maxInputTokens: options.maxInputTokens,
+            maxOutputTokens: options.maxOutputTokens,
+            onLlmProgress: (event) => {
+              uncountedPassStarted = true;
+              if (event.phase === "finish") {
+                hasCompletedLlmCall = true;
+                lastPassFinishEvent = event;
+                totalInputTokens += event.inputTokens;
+                if (!event.exactInput && event.inputTokens > 0) {
+                  allInputExact = false;
+                }
+                totalOutputTokens += event.outputTokens;
+                if (!event.exactOutput && event.outputTokens > 0) {
+                  allOutputExact = false;
+                }
+                if (event.genMs !== undefined && event.genMs >= 20 && event.outputTokens > 0) {
+                  totalTimedOutputTokens += event.outputTokens;
+                  totalGenMs += event.genMs;
+                }
+              }
+              translateBar.setWorker(
+                slotIdx,
+                {
+                  documentTitle: chap.title_en,
+                  unitCount: targets.length,
+                  passIndex: event.passIndex,
+                  totalPasses: event.totalPasses,
+                  startedAt: taskStartedAt,
+                  progress: {
+                    phase: event.phase,
+                    inputTokens: event.inputTokens,
+                    exactInput: event.exactInput,
+                    outputTokens: event.outputTokens,
+                    exactOutput: event.exactOutput,
+                    tokPerSec: event.tokPerSec,
+                  },
+                },
+                event.phase !== "stream",
+              );
+            },
+            onPassComplete: (passResults, { passIndex, totalPasses }) => {
+              for (const [unitId, translated] of passResults) {
+                const entry = pendingByUnitId.get(unitId);
+                if (!entry) continue;
+                if (isVerbose(3)) {
+                  vlog(3, `unit ${unitId} (${entry.extracted.kind}, ${translated.status})`);
+                }
+                saveTranslatedUnit({
+                  unit_id: unitId,
+                  kind: entry.extracted.kind as TranslatableBlockKind,
+                  translatable: true,
+                  status: translated.status,
+                  en: entry.extracted.en,
+                  zh: translated.zh,
+                });
+                inFlightUnitIds.delete(unitId);
+                translatedUnits++;
+              }
+              if (passResults.size > 0 && inFlightTasks.size < llmConcurrency) {
+                notifyScheduler();
+              }
+
+              if (passReserved) {
+                activePassesInFlight--;
+                passReserved = false;
+              }
+              completedBatches++;
+              completedPassesInTask++;
+              uncountedPassStarted = false;
+              if (isCiEnv()) {
+                const passLabel = totalPasses > 1 ? ` (pass ${passIndex + 1}/${totalPasses})` : "";
+                const tokenDetail = lastPassFinishEvent
+                  ? `, ${formatLlmProgress(lastPassFinishEvent)}`
+                  : "";
+                info(
+                  `translate [${completedBatches}]: "${chap.title_en}"${passLabel} — +${passResults.size} units (${translatedUnits}/${pendingTotal})${tokenDetail}, ${formatDuration(Date.now() - passStartedAt)}`,
+                  options.log,
+                );
+              }
+              lastPassFinishEvent = null;
+              passStartedAt = Date.now();
+              translateBar.update(translatedUnits, {
+                donePages: completedPages,
+                totalPages: knownTotalPages,
+              });
+
+              if (passIndex + 1 < totalPasses) {
+                if (fatalError !== null || abortController.signal.aborted) {
+                  return false;
+                }
+                if (
+                  isTimeBudgetExceeded() ||
+                  (options.maxBatches !== undefined &&
+                    completedBatches + activePassesInFlight >= options.maxBatches)
+                ) {
+                  budgetReached = true;
+                  return false;
+                }
+                activePassesInFlight++;
+                passReserved = true;
+                translateBar.setWorker(
+                  slotIdx,
+                  {
+                    documentTitle: chap.title_en,
+                    unitCount: targets.length,
+                    passIndex: passIndex + 1,
+                    totalPasses,
+                    startedAt: taskStartedAt,
+                    progress: null,
+                  },
+                  true,
+                );
+              }
+              return true;
+            },
+          });
+
+          if (targets.every((t) => translatedUnitIds.has(t.unit_id))) {
+            completedPages++;
+          }
+          releaseWorkerSlot();
+          translateBar.update(translatedUnits, {
+            donePages: completedPages,
+            totalPages: knownTotalPages,
+          });
+        } catch (batchErr) {
+          if (passReserved) {
+            activePassesInFlight--;
+            passReserved = false;
+          }
+          releaseWorkerSlot();
+
+          if (abortController.signal.aborted && fatalError !== null) {
+            return;
+          }
+
+          const msg = batchErr instanceof Error ? batchErr.message : String(batchErr);
+          const wrappedErr = msg.includes(`chapter "${chap.title_en}"`)
+            ? batchErr instanceof Error
+              ? batchErr
+              : new Error(msg)
+            : new Error(
+                `Translation failed for chapter "${chap.title_en}": ${msg}`,
+                batchErr instanceof Error ? { cause: batchErr } : undefined,
+              );
+
+          if (failFast) {
+            fatalError ??= wrappedErr;
+            abortController.abort();
+            return;
+          }
+
+          failedPages++;
+          if (uncountedPassStarted || completedPassesInTask === 0) {
+            completedBatches++;
+          }
+          for (const target of targets) {
+            if (!translatedUnitIds.has(target.unit_id)) {
+              failedUnitIds.add(target.unit_id);
+            }
+          }
+          const prefix = msg.includes(`chapter "${chap.title_en}"`)
+            ? "sync: translation failed"
+            : `sync: translation failed for chapter "${chap.title_en}"`;
+          error(`${prefix}: ${msg}`, options.log);
+          translateBar.update(translatedUnits, {
+            donePages: completedPages,
+            totalPages: knownTotalPages,
+          });
+        } finally {
+          if (passReserved) {
+            activePassesInFlight--;
+            passReserved = false;
+          }
+          for (const target of targets) {
+            inFlightUnitIds.delete(target.unit_id);
+          }
+          releaseWorkerSlot();
+          inFlightTasks.delete(taskId);
+          notifyScheduler();
+        }
+      })();
+
+      inFlightTasks.set(taskId, taskPromise);
+      return true;
+    };
+
+    let nextSnapIdx = 0;
+
+    const loadNextSnapshotPages = async (): Promise<{
+      pages: PendingPage[] | null;
+      blockedByBudget: boolean;
+    }> => {
+      while (nextSnapIdx < orderedShas.length) {
+        if (allMissingIds.size === 0 || fatalError !== null || budgetReached) {
+          return { pages: null, blockedByBudget: false };
+        }
+        const snapRank = nextSnapIdx;
+        const sha = orderedShas[snapRank];
+        const missingInSnap = missingBySnapshot.get(sha);
+        if (!missingInSnap) {
+          nextSnapIdx++;
+          continue;
+        }
+
+        let hasOwnedPendingUnit = false;
         let needsRecovery = false;
         for (const id of missingInSnap) {
-          if (!translatedUnitIds.has(id) && !failedUnitIds.has(id)) {
-            needsAnyInSnap = true;
+          if (!translatedUnitIds.has(id) && !failedUnitIds.has(id) && !unitOwnerRank.has(id)) {
+            hasOwnedPendingUnit = true;
             if (!extractedUnitsById.has(id)) {
               needsRecovery = true;
               break;
             }
           }
         }
-        if (!needsAnyInSnap) continue;
-
-        if (isBudgetExceeded()) {
-          budgetReached = true;
-          break snapshotLoop;
+        if (!hasOwnedPendingUnit) {
+          nextSnapIdx++;
+          continue;
         }
+
+        if (
+          isTimeBudgetExceeded() ||
+          (options.maxBatches !== undefined &&
+            completedBatches + activePassesInFlight >= options.maxBatches)
+        ) {
+          return { pages: null, blockedByBudget: true };
+        }
+
+        nextSnapIdx++;
 
         if (needsRecovery) {
           vlog(2, `recover snapshot: ${sha.slice(0, 8)}`);
@@ -1120,7 +1695,7 @@ export async function runSync(options: RunSyncOptions): Promise<RunSyncResult> {
           }
           let stillNeedsSnap = false;
           for (const id of missingInSnap) {
-            if (!translatedUnitIds.has(id) && !failedUnitIds.has(id)) {
+            if (!translatedUnitIds.has(id) && !failedUnitIds.has(id) && !unitOwnerRank.has(id)) {
               stillNeedsSnap = true;
               break;
             }
@@ -1128,32 +1703,15 @@ export async function runSync(options: RunSyncOptions): Promise<RunSyncResult> {
           if (!stillNeedsSnap) continue;
         }
 
+        if (fatalError !== null || budgetReached) {
+          return { pages: null, blockedByBudget: false };
+        }
+
         const snapPath = snapshotManifestPath(options.dataDir, sha);
         if (!existsSync(snapPath)) continue;
         const snap = readHydratedSnapshot(options.dataDir, sha, chapterCache);
 
-        interface PendingPage {
-          chap: ChapterNode;
-          orderedRefs: BlockRef[];
-          docOrder: number;
-        }
-
-        const countUntranslatedPageStats = (
-          orderedRefs: BlockRef[],
-        ): { untranslatedChars: number; pendingCount: number } => {
-          let untranslatedChars = 0;
-          let pendingCount = 0;
-          for (const ref of orderedRefs) {
-            if (translatedUnitIds.has(ref.unit_id) || failedUnitIds.has(ref.unit_id)) continue;
-            const extracted = extractedUnitsById.get(ref.unit_id);
-            if (!extracted || !extracted.translatable) continue;
-            untranslatedChars += extracted.en.length;
-            pendingCount++;
-          }
-          return { untranslatedChars, pendingCount };
-        };
-
-        let remainingPages: PendingPage[] = [];
+        const snapPages: PendingPage[] = [];
         let docOrder = 0;
 
         for (const vol of snap.volumes) {
@@ -1215,504 +1773,259 @@ export async function runSync(options: RunSyncOptions): Promise<RunSyncResult> {
               });
             }
 
-            const { pendingCount } = countUntranslatedPageStats(orderedRefs);
-            if (pendingCount > 0) {
-              volPages.push({ chap, orderedRefs, docOrder });
+            const hasNewlyOwnedPending = orderedRefs.some(
+              (r) =>
+                !translatedUnitIds.has(r.unit_id) &&
+                !failedUnitIds.has(r.unit_id) &&
+                extractedUnitsById.get(r.unit_id)?.translatable === true &&
+                !unitOwnerRank.has(r.unit_id),
+            );
+            if (hasNewlyOwnedPending) {
+              volPages.push({ snapRank, chap, orderedRefs, docOrder });
             }
             docOrder++;
           }
 
-          if (vol.title_unit_id && !translatedUnitIds.has(vol.title_unit_id)) {
-            const volTitleRef: BlockRef = {
-              unit_id: vol.title_unit_id,
-              ...(vol.title_prev_unit_id ? { prev_unit_id: vol.title_prev_unit_id } : {}),
-            };
-            if (volPages.length > 0) {
-              // Piggyback the single-line volume title onto the largest pending chapter in this volume
-              // so shortest-chapter-first scheduling order is preserved.
-              let largest = volPages[0];
-              let largestChars = countUntranslatedPageStats(largest.orderedRefs).untranslatedChars;
-              for (let i = 1; i < volPages.length; i++) {
-                const chars = countUntranslatedPageStats(volPages[i].orderedRefs).untranslatedChars;
-                if (chars >= largestChars) {
-                  largest = volPages[i];
-                  largestChars = chars;
-                }
+          if (
+            vol.title_unit_id &&
+            !translatedUnitIds.has(vol.title_unit_id) &&
+            !failedUnitIds.has(vol.title_unit_id)
+          ) {
+            const volTitleExtracted = extractedUnitsById.get(vol.title_unit_id);
+            if (volTitleExtracted && !volTitleExtracted.translatable) {
+              if (isVerbose(3)) {
+                vlog(3, `unit ${volTitleExtracted.unit_id} (${volTitleExtracted.kind}, non-translatable)`);
               }
-              if (!largest.orderedRefs.some((r) => r.unit_id === vol.title_unit_id)) {
-                largest.orderedRefs.push(volTitleRef);
-              }
-            } else {
-              const syntheticChap: ChapterNode = vol.chapters[0] ?? {
-                id: "__volume_title__",
-                sectname: "chapter",
-                sectnum: null,
-                title_en: vol.title_en,
-                source_path: vol.entry_file,
-                sections: [],
+              saveTranslatedUnit({
+                unit_id: volTitleExtracted.unit_id,
+                kind: volTitleExtracted.kind as UntranslatableBlockKind,
+                translatable: false,
+                en: volTitleExtracted.en,
+              });
+            } else if (volTitleExtracted?.translatable && !unitOwnerRank.has(vol.title_unit_id)) {
+              const volTitleRef: BlockRef = {
+                unit_id: vol.title_unit_id,
+                ...(vol.title_prev_unit_id ? { prev_unit_id: vol.title_prev_unit_id } : {}),
               };
-              const refs: BlockRef[] = [volTitleRef];
-              if (countUntranslatedPageStats(refs).pendingCount > 0) {
-                volPages.push({ chap: syntheticChap, orderedRefs: refs, docOrder: docOrder++ });
+              if (volPages.length > 0) {
+                // Piggyback the single-line volume title onto the largest pending chapter in this volume
+                // so shortest-chapter-first scheduling order is preserved.
+                let largest = volPages[0];
+                let largestChars = countUntranslatedPageStats(largest.orderedRefs).untranslatedChars;
+                for (let i = 1; i < volPages.length; i++) {
+                  const chars = countUntranslatedPageStats(volPages[i].orderedRefs).untranslatedChars;
+                  if (chars >= largestChars) {
+                    largest = volPages[i];
+                    largestChars = chars;
+                  }
+                }
+                if (!largest.orderedRefs.some((r) => r.unit_id === vol.title_unit_id)) {
+                  largest.orderedRefs.push(volTitleRef);
+                }
+              } else {
+                const syntheticChap: ChapterNode = vol.chapters[0] ?? {
+                  id: "__volume_title__",
+                  sectname: "chapter",
+                  sectnum: null,
+                  title_en: vol.title_en,
+                  source_path: vol.entry_file,
+                  sections: [],
+                };
+                const refs: BlockRef[] = [volTitleRef];
+                if (countUntranslatedPageStats(refs).pendingCount > 0) {
+                  volPages.push({ snapRank, chap: syntheticChap, orderedRefs: refs, docOrder: docOrder++ });
+                }
               }
             }
           }
 
-          remainingPages.push(...volPages);
+          snapPages.push(...volPages);
         }
 
-        knownTotalPages += remainingPages.length;
-        let completedPagesInSnap = 0;
-        translateBar.setPages(completedPagesAcrossSnapshots, knownTotalPages);
-
-        const hasInFlightOverlap = (orderedRefs: BlockRef[], inFlightUnitIds: Set<string>): boolean => {
-          for (const ref of orderedRefs) {
+        for (const page of snapPages) {
+          for (const ref of page.orderedRefs) {
             if (translatedUnitIds.has(ref.unit_id) || failedUnitIds.has(ref.unit_id)) continue;
             const extracted = extractedUnitsById.get(ref.unit_id);
             if (!extracted || !extracted.translatable) continue;
-            if (inFlightUnitIds.has(ref.unit_id)) return true;
-          }
-          return false;
-        };
-
-        const inFlightUnitIds = new Set<string>();
-        const inFlightTasks = new Map<number, Promise<void>>();
-        const slotOccupied = new Array<boolean>(llmConcurrency).fill(false);
-        const acquireWorkerSlot = (): number => {
-          const idx = slotOccupied.indexOf(false);
-          const chosen = idx >= 0 ? idx : 0;
-          slotOccupied[chosen] = true;
-          return chosen;
-        };
-        let nextTaskId = 0;
-        let activePassesInFlight = 0;
-        const abortController = new AbortController();
-        let fatalError: unknown = null;
-
-        const launchPageTask = (page: PendingPage, untranslatedChars: number): boolean => {
-          const { chap, orderedRefs } = page;
-          const chapterBlocks: ChapterContextBlock[] = [];
-          const pendingRefs: Array<{ ref: BlockRef; extracted: ExtractedUnit }> = [];
-
-          for (const ref of orderedRefs) {
-            const existingToml = loadUnit(ref.unit_id);
-            if (existingToml && isUnitTranslated(existingToml)) {
-              chapterBlocks.push(
-                existingToml.translatable
-                  ? {
-                      unit_id: existingToml.unit_id,
-                      kind: existingToml.kind,
-                      en: existingToml.en,
-                      zh: existingToml.zh,
-                      status: existingToml.status,
-                    }
-                  : {
-                      unit_id: existingToml.unit_id,
-                      kind: existingToml.kind,
-                      en: existingToml.en,
-                    },
-              );
-              continue;
-            }
-
-            const extracted = extractedUnitsById.get(ref.unit_id);
-            if (!extracted) continue;
-
-            if (!extracted.translatable) {
-              if (isVerbose(3)) {
-                vlog(3, `unit ${extracted.unit_id} (${extracted.kind}, non-translatable)`);
-              }
-              saveTranslatedUnit({
-                unit_id: extracted.unit_id,
-                kind: extracted.kind as UntranslatableBlockKind,
-                translatable: false,
-                en: extracted.en,
-              });
-              chapterBlocks.push({
-                unit_id: extracted.unit_id,
-                kind: extracted.kind,
-                en: extracted.en,
-              });
-              continue;
-            }
-
-            chapterBlocks.push({
-              unit_id: extracted.unit_id,
-              kind: extracted.kind,
-              en: extracted.en,
-            });
-            if (!failedUnitIds.has(ref.unit_id)) {
-              pendingRefs.push({ ref, extracted });
+            if (!unitOwnerRank.has(ref.unit_id)) {
+              unitOwnerRank.set(ref.unit_id, snapRank);
             }
           }
+        }
 
-          if (pendingRefs.length === 0) return false;
+        if (snapPages.length === 0) continue;
 
-          const targets: TranslationTarget[] = [];
-          for (const { ref, extracted } of pendingRefs) {
-            if (translatedUnitIds.has(extracted.unit_id)) continue;
-            let prevEn: string | undefined;
-            let prevZh: string | undefined;
-            const effectivePrevUnitId = ref.prev_unit_id ?? prevUnitById.get(extracted.unit_id);
-            if (effectivePrevUnitId) {
-              const prevUnit = loadUnit(effectivePrevUnitId);
-              if (prevUnit && prevUnit.translatable && prevUnit.status !== "untranslated") {
-                prevEn = prevUnit.en;
-                prevZh = prevUnit.zh;
-              }
-            }
-            targets.push({
-              unit_id: extracted.unit_id,
-              en: extracted.en,
-              kind: extracted.kind,
-              prev_en: prevEn,
-              prev_zh: prevZh,
-            });
+        knownTotalPages += snapPages.length;
+        translateBar.setPages(completedPages, knownTotalPages);
+        return { pages: snapPages, blockedByBudget: false };
+      }
+
+      return { pages: null, blockedByBudget: false };
+    };
+
+    const tryLaunchPages = (
+      pages: PendingPage[],
+    ): { remaining: PendingPage[]; launchedAny: boolean; hitBudget: boolean } => {
+      const candidates: Array<{
+        page: PendingPage;
+        untranslatedChars: number;
+        pendingCount: number;
+      }> = [];
+      let pageCountedComplete = false;
+      for (const page of pages) {
+        const stats = countUntranslatedPageStats(page.orderedRefs);
+        if (stats.pendingCount > 0) {
+          candidates.push({
+            page,
+            untranslatedChars: stats.untranslatedChars,
+            pendingCount: stats.pendingCount,
+          });
+        } else if (!page.orderedRefs.some((r) => failedUnitIds.has(r.unit_id))) {
+          completedPages++;
+          pageCountedComplete = true;
+        }
+      }
+      if (pageCountedComplete) {
+        translateBar.setPages(completedPages, knownTotalPages);
+      }
+
+      // Prioritize higher-tier snapshots first, then shorter pages first within each snapshot
+      candidates.sort(
+        (a, b) =>
+          a.page.snapRank - b.page.snapRank ||
+          a.untranslatedChars - b.untranslatedChars ||
+          a.pendingCount - b.pendingCount ||
+          a.page.orderedRefs.length - b.page.orderedRefs.length ||
+          a.page.docOrder - b.page.docOrder,
+      );
+
+      const remaining: PendingPage[] = [];
+      let launchedAny = false;
+      let hitBudget = false;
+      for (let i = 0; i < candidates.length; i++) {
+        const cand = candidates[i];
+        if (
+          isTimeBudgetExceeded() ||
+          (options.maxBatches !== undefined &&
+            completedBatches + activePassesInFlight >= options.maxBatches)
+        ) {
+          hitBudget = true;
+          for (let j = i; j < candidates.length; j++) {
+            remaining.push(candidates[j].page);
           }
-
-          if (targets.length === 0) return false;
-
-          const taskId = nextTaskId++;
-          const slotIdx = acquireWorkerSlot();
-          const taskStartedAt = Date.now();
-          let slotReleased = false;
-          const releaseWorkerSlot = () => {
-            if (slotReleased) return;
-            slotReleased = true;
-            slotOccupied[slotIdx] = false;
-            translateBar.clearWorker(slotIdx);
-          };
-
-          const pendingByUnitId = new Map(
-            pendingRefs.map((entry) => [entry.extracted.unit_id, entry]),
-          );
-          for (const target of targets) {
-            inFlightUnitIds.add(target.unit_id);
+          break;
+        }
+        if (inFlightTasks.size >= llmConcurrency) {
+          for (let j = i; j < candidates.length; j++) {
+            remaining.push(candidates[j].page);
           }
-          activePassesInFlight++;
-          let passReserved = true;
-          let completedPassesInTask = 0;
-          let uncountedPassStarted = false;
+          break;
+        }
+        if (hasPageConflict(cand.page)) {
+          remaining.push(cand.page);
+          continue;
+        }
 
-          translateBar.setWorker(
-            slotIdx,
-            {
-              documentTitle: chap.title_en,
-              unitCount: targets.length,
-              startedAt: taskStartedAt,
-              progress: null,
-            },
-            true,
-          );
+        if (launchPageTask(cand.page, cand.untranslatedChars)) {
+          launchedAny = true;
+        } else if (!cand.page.orderedRefs.some((r) => failedUnitIds.has(r.unit_id))) {
+          completedPages++;
+          translateBar.setPages(completedPages, knownTotalPages);
+        }
+      }
+      return { remaining, launchedAny, hitBudget };
+    };
 
-          vlog(
-            2,
-            `translate batch ${completedBatches + activePassesInFlight}: chapter="${chap.title_en}" (${targets.length} targets, ${untranslatedChars} chars, ${chapterBlocks.length} context)`,
-          );
+    let remainingPages: PendingPage[] = [];
 
-          const taskPromise = (async () => {
-            let passStartedAt = taskStartedAt;
-            let lastPassFinishEvent: LlmProgressSnapshot | null = null;
-            try {
-              await translateChapterBatch({
-                glossaryMarkdown,
-                chapterTitle: chap.title_en,
-                chapterBlocks,
-                targets,
-                provider: options.provider,
-                model: options.model,
-                baseUrl: options.baseUrl,
-                reasoningEffort: options.reasoningEffort,
-                abortSignal: abortController.signal,
-                maxInputTokens: options.maxInputTokens,
-                maxOutputTokens: options.maxOutputTokens,
-                onLlmProgress: (event) => {
-                  uncountedPassStarted = true;
-                  if (event.phase === "finish") {
-                    hasCompletedLlmCall = true;
-                    lastPassFinishEvent = event;
-                    totalInputTokens += event.inputTokens;
-                    if (!event.exactInput && event.inputTokens > 0) {
-                      allInputExact = false;
-                    }
-                    totalOutputTokens += event.outputTokens;
-                    if (!event.exactOutput && event.outputTokens > 0) {
-                      allOutputExact = false;
-                    }
-                    if (event.genMs !== undefined && event.genMs >= 20 && event.outputTokens > 0) {
-                      totalTimedOutputTokens += event.outputTokens;
-                      totalGenMs += event.genMs;
-                    }
-                  }
-                  translateBar.setWorker(
-                    slotIdx,
-                    {
-                      documentTitle: chap.title_en,
-                      unitCount: targets.length,
-                      passIndex: event.passIndex,
-                      totalPasses: event.totalPasses,
-                      startedAt: taskStartedAt,
-                      progress: {
-                        phase: event.phase,
-                        inputTokens: event.inputTokens,
-                        exactInput: event.exactInput,
-                        outputTokens: event.outputTokens,
-                        exactOutput: event.exactOutput,
-                        tokPerSec: event.tokPerSec,
-                      },
-                    },
-                    event.phase !== "stream",
-                  );
-                },
-                onPassComplete: (passResults, { passIndex, totalPasses }) => {
-                  for (const [unitId, translated] of passResults) {
-                    const entry = pendingByUnitId.get(unitId);
-                    if (!entry) continue;
-                    if (isVerbose(3)) {
-                      vlog(3, `unit ${unitId} (${entry.extracted.kind}, ${translated.status})`);
-                    }
-                    saveTranslatedUnit({
-                      unit_id: unitId,
-                      kind: entry.extracted.kind as TranslatableBlockKind,
-                      translatable: true,
-                      status: translated.status,
-                      en: entry.extracted.en,
-                      zh: translated.zh,
-                    });
-                    inFlightUnitIds.delete(unitId);
-                    translatedUnits++;
-                  }
+    try {
+      while (
+        remainingPages.length > 0 ||
+        nextSnapIdx < orderedShas.length ||
+        inFlightTasks.size > 0
+      ) {
+        if (fatalError !== null || budgetReached) {
+          break;
+        }
+        if (allMissingIds.size === 0 && inFlightTasks.size === 0) {
+          break;
+        }
 
-                  if (passReserved) {
-                    activePassesInFlight--;
-                    passReserved = false;
-                  }
-                  completedBatches++;
-                  completedPassesInTask++;
-                  uncountedPassStarted = false;
-                  if (isCiEnv()) {
-                    const passLabel = totalPasses > 1 ? ` (pass ${passIndex + 1}/${totalPasses})` : "";
-                    const tokenDetail = lastPassFinishEvent
-                      ? `, ${formatLlmProgress(lastPassFinishEvent)}`
-                      : "";
-                    info(
-                      `translate [${completedBatches}]: "${chap.title_en}"${passLabel} — +${passResults.size} units (${translatedUnits}/${pendingTotal})${tokenDetail}, ${formatDuration(Date.now() - passStartedAt)}`,
-                      options.log,
-                    );
-                  }
-                  lastPassFinishEvent = null;
-                  passStartedAt = Date.now();
-                  translateBar.update(translatedUnits, {
-                    donePages: completedPagesAcrossSnapshots + completedPagesInSnap,
-                    totalPages: knownTotalPages,
-                  });
+        wakePending = false;
+        let launchedAny = false;
+        let blockedByBudget = false;
 
-                  if (passIndex + 1 < totalPasses) {
-                    if (fatalError !== null || abortController.signal.aborted) {
-                      return false;
-                    }
-                    if (
-                      isTimeBudgetExceeded() ||
-                      (options.maxBatches !== undefined &&
-                        completedBatches + activePassesInFlight >= options.maxBatches)
-                    ) {
-                      budgetReached = true;
-                      return false;
-                    }
-                    activePassesInFlight++;
-                    passReserved = true;
-                    translateBar.setWorker(
-                      slotIdx,
-                      {
-                        documentTitle: chap.title_en,
-                        unitCount: targets.length,
-                        passIndex: passIndex + 1,
-                        totalPasses,
-                        startedAt: taskStartedAt,
-                        progress: null,
-                      },
-                      true,
-                    );
-                  }
-                  return true;
-                },
-              });
+        if (remainingPages.length > 0) {
+          const pass = tryLaunchPages(remainingPages);
+          remainingPages = pass.remaining;
+          launchedAny ||= pass.launchedAny;
+          blockedByBudget ||= pass.hitBudget;
+        }
 
-              if (targets.every((t) => translatedUnitIds.has(t.unit_id))) {
-                completedPagesInSnap++;
-              }
-              releaseWorkerSlot();
-              translateBar.update(translatedUnits, {
-                donePages: completedPagesAcrossSnapshots + completedPagesInSnap,
-                totalPages: knownTotalPages,
-              });
-            } catch (batchErr) {
-              if (passReserved) {
-                activePassesInFlight--;
-                passReserved = false;
-              }
-              releaseWorkerSlot();
-
-              if (abortController.signal.aborted && fatalError !== null) {
-                return;
-              }
-
-              const msg = batchErr instanceof Error ? batchErr.message : String(batchErr);
-              const wrappedErr = msg.includes(`chapter "${chap.title_en}"`)
-                ? batchErr instanceof Error
-                  ? batchErr
-                  : new Error(msg)
-                : new Error(
-                    `Translation failed for chapter "${chap.title_en}": ${msg}`,
-                    batchErr instanceof Error ? { cause: batchErr } : undefined,
-                  );
-
-              if (failFast) {
-                fatalError ??= wrappedErr;
-                abortController.abort();
-                return;
-              }
-
-              failedPages++;
-              if (uncountedPassStarted || completedPassesInTask === 0) {
-                completedBatches++;
-              }
-              for (const target of targets) {
-                if (!translatedUnitIds.has(target.unit_id)) {
-                  failedUnitIds.add(target.unit_id);
-                }
-              }
-              const prefix = msg.includes(`chapter "${chap.title_en}"`)
-                ? "sync: translation failed"
-                : `sync: translation failed for chapter "${chap.title_en}"`;
-              error(`${prefix}: ${msg}`, options.log);
-              translateBar.update(translatedUnits, {
-                donePages: completedPagesAcrossSnapshots + completedPagesInSnap,
-                totalPages: knownTotalPages,
-              });
-            } finally {
-              if (passReserved) {
-                activePassesInFlight--;
-                passReserved = false;
-              }
-              for (const target of targets) {
-                inFlightUnitIds.delete(target.unit_id);
-              }
-              releaseWorkerSlot();
-              inFlightTasks.delete(taskId);
-            }
-          })();
-
-          inFlightTasks.set(taskId, taskPromise);
-          return true;
-        };
-
-        while (remainingPages.length > 0 || inFlightTasks.size > 0) {
+        while (
+          inFlightTasks.size < llmConcurrency &&
+          !blockedByBudget &&
+          !budgetReached &&
+          fatalError === null &&
+          nextSnapIdx < orderedShas.length &&
+          allMissingIds.size > 0
+        ) {
+          const loadRes = await loadNextSnapshotPages();
+          if (loadRes.blockedByBudget) {
+            blockedByBudget = true;
+            break;
+          }
+          if (!loadRes.pages || loadRes.pages.length === 0) {
+            break;
+          }
           if (fatalError !== null || budgetReached) {
+            remainingPages.push(...loadRes.pages);
             break;
           }
-
-          let launchedAny = false;
-          if (remainingPages.length > 0) {
-            const candidates: Array<{
-              page: PendingPage;
-              untranslatedChars: number;
-              pendingCount: number;
-            }> = [];
-            let pageCountedComplete = false;
-            for (const page of remainingPages) {
-              const stats = countUntranslatedPageStats(page.orderedRefs);
-              if (stats.pendingCount > 0) {
-                candidates.push({
-                  page,
-                  untranslatedChars: stats.untranslatedChars,
-                  pendingCount: stats.pendingCount,
-                });
-              } else if (!page.orderedRefs.some((r) => failedUnitIds.has(r.unit_id))) {
-                completedPagesInSnap++;
-                pageCountedComplete = true;
-              }
-            }
-            if (pageCountedComplete) {
-              translateBar.setPages(
-                completedPagesAcrossSnapshots + completedPagesInSnap,
-                knownTotalPages,
-              );
-            }
-
-            // Translate shorter pages first across all volumes in this snapshot
-            candidates.sort(
-              (a, b) =>
-                a.untranslatedChars - b.untranslatedChars ||
-                a.pendingCount - b.pendingCount ||
-                a.page.orderedRefs.length - b.page.orderedRefs.length ||
-                a.page.docOrder - b.page.docOrder,
-            );
-
-            const nextRemaining: PendingPage[] = [];
-            let blockedByBudget = false;
-            for (let i = 0; i < candidates.length; i++) {
-              const cand = candidates[i];
-              if (
-                isTimeBudgetExceeded() ||
-                (options.maxBatches !== undefined &&
-                  completedBatches + activePassesInFlight >= options.maxBatches)
-              ) {
-                blockedByBudget = true;
-                for (let j = i; j < candidates.length; j++) {
-                  nextRemaining.push(candidates[j].page);
-                }
-                break;
-              }
-              if (inFlightTasks.size >= llmConcurrency) {
-                for (let j = i; j < candidates.length; j++) {
-                  nextRemaining.push(candidates[j].page);
-                }
-                break;
-              }
-              if (hasInFlightOverlap(cand.page.orderedRefs, inFlightUnitIds)) {
-                nextRemaining.push(cand.page);
-                continue;
-              }
-
-              if (launchPageTask(cand.page, cand.untranslatedChars)) {
-                launchedAny = true;
-              }
-            }
-            remainingPages = nextRemaining;
-
-            if (blockedByBudget && inFlightTasks.size === 0) {
-              budgetReached = true;
-              break;
-            }
-          }
-
-          if (fatalError !== null || budgetReached) {
+          if (wakePending) {
+            // A higher-priority task settled while awaiting async snapshot recovery;
+            // return to the top of the outer loop to prioritize newly-unblocked pages first.
+            remainingPages.push(...loadRes.pages);
             break;
           }
-
-          if (inFlightTasks.size > 0) {
-            await Promise.race(inFlightTasks.values());
-          } else if (!launchedAny) {
+          const newPass = tryLaunchPages(loadRes.pages);
+          remainingPages.push(...newPass.remaining);
+          launchedAny ||= newPass.launchedAny;
+          if (newPass.hitBudget) {
+            blockedByBudget = true;
             break;
           }
+        }
+
+        if (fatalError !== null || budgetReached) {
+          break;
+        }
+        if (blockedByBudget && inFlightTasks.size === 0) {
+          budgetReached = true;
+          break;
         }
 
         if (inFlightTasks.size > 0) {
-          await Promise.all(inFlightTasks.values());
-        }
-        if (fatalError !== null) {
-          throw fatalError;
-        }
-        completedPagesAcrossSnapshots += completedPagesInSnap;
-        translateBar.update(translatedUnits, {
-          donePages: completedPagesAcrossSnapshots,
-          totalPages: knownTotalPages,
-        });
-        if (budgetReached) {
-          break snapshotLoop;
+          await waitForSchedulerEvent();
+        } else if (wakePending) {
+          continue;
+        } else if (!launchedAny && nextSnapIdx >= orderedShas.length) {
+          break;
+        } else if (!launchedAny) {
+          break;
         }
       }
+
+      if (inFlightTasks.size > 0) {
+        await Promise.all(inFlightTasks.values());
+      }
+      if (fatalError !== null) {
+        throw fatalError;
+      }
+      translateBar.update(translatedUnits, {
+        donePages: completedPages,
+        totalPages: knownTotalPages,
+      });
       const detailParts: string[] = [];
       if (hasCompletedLlmCall) {
         detailParts.push(formatCumulativeSummary());

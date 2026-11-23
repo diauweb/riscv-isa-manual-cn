@@ -1,4 +1,4 @@
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { join, relative } from "node:path";
 import {
   ChapterManifestSchema,
@@ -17,7 +17,7 @@ import {
   MIN_PARALLEL_ITEMS,
   MIN_PARALLEL_SNAPSHOTS,
 } from "../parallel/index.ts";
-import { computeUnitId } from "../parser/hash.ts";
+import { computeUnitId, hasOuterBookTitleQuotes } from "../parser/hash.ts";
 import { createProgress } from "../progress.ts";
 import { parseUnitToml } from "../toml/index.ts";
 
@@ -70,23 +70,8 @@ export interface ValidateUnitsBatchResult {
 
 function walkFiles(dir: string, suffix: string): string[] {
   if (!existsSync(dir)) return [];
-  const results: string[] = [];
-  const stack = [dir];
-  while (stack.length > 0) {
-    const current = stack.pop()!;
-    const entries = readdirSync(current, { withFileTypes: true }).sort((a, b) =>
-      a.name.localeCompare(b.name),
-    );
-    for (const entry of entries) {
-      const fullPath = join(current, entry.name);
-      if (entry.isDirectory()) {
-        stack.push(fullPath);
-      } else if (entry.isFile() && entry.name.endsWith(suffix)) {
-        results.push(fullPath);
-      }
-    }
-  }
-  return results;
+  const glob = new Bun.Glob(`**/*${suffix}`);
+  return Array.from(glob.scanSync({ cwd: dir, onlyFiles: true }), (rel) => join(dir, rel)).sort();
 }
 
 export function validateChaptersBatch(files: string[], dataDir: string): ValidateChaptersBatchResult {
@@ -199,6 +184,9 @@ export function validateUnitsBatch(files: string[], dataDir: string): ValidateUn
         if (unit.translatable && /^=+\s+/.test(unit.zh.trim())) {
           errors.push(`Heading unit ${rel} has leading '=' markers in zh`);
         }
+        if (unit.translatable && hasOuterBookTitleQuotes(unit.zh)) {
+          errors.push(`Heading unit ${rel} is wrapped in Chinese book-title quotes (《...》) in zh`);
+        }
       }
       if (isVerbose(3)) vlog(3, `validate unit ${rel} (${unit.kind}) OK`);
     } catch (err) {
@@ -223,15 +211,10 @@ export async function validateDataRepo(
   let chapterCount = 0;
   let snapshotCount = 0;
 
-  // 1. Validate GLOSSARY.md
+  // 1. Validate GLOSSARY.md (may be intentionally blank when no project-specific overrides exist)
   const glossaryPath = join(dataDir, "GLOSSARY.md");
   if (!existsSync(glossaryPath)) {
     errors.push("Missing GLOSSARY.md");
-  } else {
-    const glossary = readFileSync(glossaryPath, "utf8");
-    if (glossary.trim().length === 0) {
-      errors.push("GLOSSARY.md is empty");
-    }
   }
 
   // 2. Validate manifests/index.json

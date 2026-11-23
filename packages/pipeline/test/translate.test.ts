@@ -1,8 +1,10 @@
 import { APICallError, NoObjectGeneratedError, RetryError } from "ai";
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import {
+  buildSystemPrompt,
   defaultModelForProvider,
   estimateTokens,
+  hasActiveGlossaryContent,
   parseUnitFenceTranslations,
   resolveProvider,
   salvageTruncatedTranslations,
@@ -121,6 +123,30 @@ describe("validateTranslationStructure", () => {
 
     expect(validateTranslationStructure("Overview", "== 概述", "heading").ok).toBe(false);
     expect(validateTranslationStructure("Overview", "概述", "heading").ok).toBe(true);
+    expect(
+      validateTranslationStructure(
+        "The RISC-V Instruction Set Manual, Volume I: Unprivileged Architecture",
+        "《RISC-V 指令集手册，第一卷：非特权架构》",
+        "heading",
+      ).ok,
+    ).toBe(false);
+    expect(
+      validateTranslationStructure(
+        "The RISC-V Instruction Set Manual, Volume I: Unprivileged Architecture",
+        "RISC-V 指令集手册，第一卷：非特权架构",
+        "heading",
+      ).ok,
+    ).toBe(true);
+    expect(
+      validateTranslationStructure(
+        "Comparison of Spec A and Spec B",
+        "关于《规范 A》与《规范 B》的说明",
+        "heading",
+      ).ok,
+    ).toBe(true);
+    expect(
+      validateTranslationStructure("See the Reference Manual.", "《参考手册》", "paragraph").ok,
+    ).toBe(true);
   });
 
   it("handles unconstrained ``...`` spans followed by `...` spans on the same line", () => {
@@ -240,8 +266,8 @@ describe("translateChapterBatch", () => {
           unit_id: UNIT_B,
           en: "Add 12 and `x1` with 0x1f; see <<sec-1>>.",
           kind: "paragraph",
-          prev_en: "Add 8 and `x1` with 0x1f; see <<sec-1>>.",
-          prev_zh: "将 8 与 `x1` 和 0x1f 相加；参见 <<sec-1>>。",
+          ref_en: "Add 8 and `x1` with 0x1f; see <<sec-1>>.",
+          ref_zh: "将 8 与 `x1` 和 0x1f 相加；参见 <<sec-1>>。",
         },
       ],
       provider: "mock",
@@ -265,6 +291,7 @@ describe("translateChapterBatch", () => {
         system: opts.system,
         messages: opts.messages.map((m) => ({ ...m })),
       });
+      expect(opts.system).toContain('<rule_file name="STANDARDS.md">');
       expect(opts.system).toContain('<rule_file name="GLOSSARY.md">');
       expect(opts.system).toContain('<translation id="');
 
@@ -376,6 +403,56 @@ describe("translateChapterBatch", () => {
     expect(out.get(UNIT_B)).toEqual({ zh: "使用 `x1`。", status: "machine" });
   });
 
+  it("strips accidental outer 《...》 quotes on heading translations from LLM output while keeping inner citations", async () => {
+    setGenerateObjectForTest(async () => ({
+      object: {
+        translations: [
+          { unit_id: UNIT_A, zh: "《RISC-V 指令集手册，第一卷：非特权架构》" },
+          { unit_id: UNIT_B, zh: "关于《规范 A》与《规范 B》的说明" },
+        ],
+      },
+    }));
+
+    const out = await translateChapterBatch({
+      glossaryMarkdown: "",
+      chapterTitle: "Headings",
+      chapterBlocks: [
+        {
+          unit_id: UNIT_A,
+          kind: "heading",
+          en: "The RISC-V Instruction Set Manual, Volume I: Unprivileged Architecture",
+        },
+        {
+          unit_id: UNIT_B,
+          kind: "heading",
+          en: "Comparison of Spec A and Spec B",
+        },
+      ],
+      targets: [
+        {
+          unit_id: UNIT_A,
+          kind: "heading",
+          en: "The RISC-V Instruction Set Manual, Volume I: Unprivileged Architecture",
+        },
+        {
+          unit_id: UNIT_B,
+          kind: "heading",
+          en: "Comparison of Spec A and Spec B",
+        },
+      ],
+      provider: "deepseek",
+    });
+
+    expect(out.get(UNIT_A)).toEqual({
+      zh: "RISC-V 指令集手册，第一卷：非特权架构",
+      status: "machine",
+    });
+    expect(out.get(UNIT_B)).toEqual({
+      zh: "关于《规范 A》与《规范 B》的说明",
+      status: "machine",
+    });
+  });
+
   it("sends exact XML system prompt over HTTP SSE stream, parses XML <translation> fences, and reports live ~tokens + final exact tokens", async () => {
     process.env.DEEPSEEK_API_KEY = "test-deepseek-key";
     const originalFetch = globalThis.fetch;
@@ -443,6 +520,7 @@ describe("translateChapterBatch", () => {
 
       const msgs1 = wireBodies[0].messages as Array<{ role: string; content: string }>;
       expect(msgs1.map((m) => m.role)).toEqual(["system", "user"]);
+      expect(msgs1[0].content).toContain('<rule_file name="STANDARDS.md">');
       expect(msgs1[0].content).toContain('<rule_file name="GLOSSARY.md">');
       expect(msgs1[0].content).toMatch(/<\/translation>$/);
 
@@ -563,7 +641,7 @@ describe("translateChapterBatch", () => {
     }
   });
 
-  it("places <change_history> with <diff> and <previous_translation> immediately before <unit>", async () => {
+  it("places <translation_reference> with <diff> and <reference_translation> immediately before <unit>", async () => {
     let capturedPrompt = "";
     let capturedSystem = "";
 
@@ -586,24 +664,25 @@ describe("translateChapterBatch", () => {
           unit_id: UNIT_B,
           en: "Add 12 and `x1`.",
           kind: "paragraph",
-          prev_en: "Add 8 and `x1`.",
-          prev_zh: "将 8 与 `x1` 相加。",
+          ref_en: "Add 8 and `x1`.",
+          ref_zh: "将 8 与 `x1` 相加。",
         },
       ],
       provider: "google",
     });
 
-    expect(capturedSystem).toContain('<change_history unit_id="...">');
+    expect(capturedSystem).toContain('<translation_reference unit_id="...">');
+    expect(capturedSystem).toContain("<reference_translation>");
     expect(capturedPrompt).toContain(
       [
-        `<change_history unit_id="${UNIT_B}">`,
+        `<translation_reference unit_id="${UNIT_B}">`,
         "<diff>",
         "Add [-8-]{+12+} and `x1`.",
         "</diff>",
-        "<previous_translation>",
+        "<reference_translation>",
         "将 8 与 `x1` 相加。",
-        "</previous_translation>",
-        "</change_history>",
+        "</reference_translation>",
+        "</translation_reference>",
         `<unit id="${UNIT_B}" kind="paragraph">`,
         "Add 12 and `x1`.",
         "</unit>",
@@ -727,7 +806,13 @@ describe("translateChapterBatch", () => {
       cause: new Error("Invalid JSON"),
       text: "{bad json",
       response: { id: "1", timestamp: new Date(), modelId: "test-model" },
-      usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 },
+      usage: {
+        inputTokens: 1,
+        inputTokenDetails: { noCacheTokens: 1, cacheReadTokens: 0, cacheWriteTokens: 0 },
+        outputTokens: 1,
+        outputTokenDetails: { textTokens: 1, reasoningTokens: 0 },
+        totalTokens: 2,
+      },
       finishReason: "stop",
     });
 
@@ -1037,11 +1122,12 @@ describe("translateChapterBatch", () => {
 
     await translateChapterBatch({
       glossaryMarkdown: "- `x1` -> `x1`",
+      standardsMarkdown: "",
       chapterTitle: "Memory Model",
       chapterBlocks: tier2Blocks,
       targets: [{ unit_id: UNIT_B, en: "Translate `x1` cleanly.", kind: "paragraph" }],
       provider: "deepseek",
-      maxInputTokens: 1650,
+      maxInputTokens: 1800,
     });
     expect(tier2User).toContain("[C1]");
     expect(tier2User).toContain("[C4]");
@@ -1079,6 +1165,7 @@ describe("translateChapterBatch", () => {
 
     const tier3Out = await translateChapterBatch({
       glossaryMarkdown: "- `x1` -> `x1`",
+      standardsMarkdown: "",
       chapterTitle: "Giant Chapter",
       chapterBlocks: tier3Blocks,
       targets: [
@@ -1316,6 +1403,7 @@ describe("translateChapterBatch", () => {
     // deepseek low: snake_case reasoning_effort without temperature
     expect(capturedBodies[0]!.url).toContain("deepseek");
     expect(capturedBodies[0]!.body.reasoning_effort).toBe("low");
+    expect(capturedBodies[0]!.body.thinking).toEqual({ type: "enabled" });
     expect(capturedBodies[0]!.body.temperature).toBeUndefined();
 
     // openai high vs none
@@ -1328,18 +1416,20 @@ describe("translateChapterBatch", () => {
     // google medium vs none
     expect(capturedBodies[3]!.url).toContain("generativelanguage.googleapis.com");
     expect((capturedBodies[3]!.body.generationConfig as Record<string, unknown>)?.thinkingConfig).toEqual({
-      thinkingBudget: 8192,
+      thinkingLevel: "medium",
     });
     expect((capturedBodies[4]!.body.generationConfig as Record<string, unknown>)?.thinkingConfig).toEqual({
-      thinkingBudget: 0,
+      thinkingLevel: "low",
     });
+    expect((capturedBodies[4]!.body.generationConfig as Record<string, unknown>)?.temperature).toBe(0);
 
     // anthropic high vs none
     expect(capturedBodies[5]!.url).toContain("anthropic.com");
-    expect(capturedBodies[5]!.body.thinking).toEqual({ type: "enabled", budget_tokens: 16384 });
+    expect(capturedBodies[5]!.body.thinking).toEqual({ type: "adaptive", display: "summarized" });
+    expect(capturedBodies[5]!.body.output_config).toEqual({ effort: "high" });
     expect(capturedBodies[5]!.body.temperature).toBeUndefined();
-    expect(capturedBodies[6]!.body.thinking).toBeUndefined();
-    expect(capturedBodies[6]!.body.temperature).toBe(0);
+    expect(capturedBodies[6]!.body.thinking).toEqual({ type: "disabled" });
+    expect(capturedBodies[6]!.body.temperature).toBeUndefined();
   });
 
   it("rejects invalid reasoningEffort even with mock provider", async () => {
@@ -1353,5 +1443,105 @@ describe("translateChapterBatch", () => {
         reasoningEffort: "invalid",
       }),
     ).rejects.toThrow("Invalid AI_REASONING_EFFORT value");
+  });
+
+  it("injects default STANDARDS.md, omits blank or comment/skeleton GLOSSARY.md, and appends active GLOSSARY.md after STANDARDS.md", async () => {
+    expect(hasActiveGlossaryContent("")).toBe(false);
+    expect(hasActiveGlossaryContent("   \n\t\r\n  ")).toBe(false);
+    expect(
+      hasActiveGlossaryContent(
+        [
+          "<!--",
+          "  Project-specific overrides only; baseline rules live in STANDARDS.md.",
+          "-->",
+          "# RISC-V 术语表 (Glossary)",
+          "",
+          "---",
+          "",
+          "| English | 中文 | Notes |",
+          "| :--- | :---: | ---: |",
+          "<!-- | sample | 示例 | -->",
+        ].join("\n"),
+      ),
+    ).toBe(false);
+    expect(
+      hasActiveGlossaryContent(
+        [
+          "# Glossary",
+          "",
+          "| English | 中文 | Notes |",
+          "|---------|------|-------|",
+          "| hart | 硬件线程 | override |",
+        ].join("\n"),
+      ),
+    ).toBe(true);
+    expect(hasActiveGlossaryContent("- `hart` -> 硬件线程")).toBe(true);
+
+    const capturedSystems: string[] = [];
+    setGenerateObjectForTest(async (opts) => {
+      capturedSystems.push(opts.system);
+      return {
+        object: {
+          translations: [{ unit_id: UNIT_A, zh: "保留 `x0`。" }],
+        },
+        finishReason: "stop",
+      };
+    });
+
+    // (a) + (b1): Default STANDARDS.md injected; blank GLOSSARY.md ("") completely omitted
+    await translateChapterBatch({
+      glossaryMarkdown: "",
+      chapterTitle: "Chapter Blank Glossary",
+      chapterBlocks: [{ unit_id: UNIT_A, kind: "paragraph", en: "Keep `x0`." }],
+      targets: [{ unit_id: UNIT_A, kind: "paragraph", en: "Keep `x0`." }],
+      provider: "google",
+    });
+
+    // (b2): Comment/header/table-skeleton-only GLOSSARY.md completely omitted
+    await translateChapterBatch({
+      glossaryMarkdown:
+        "<!-- comment only -->\n# Glossary\n\n| English | 中文 |\n|---------|------|\n",
+      chapterTitle: "Chapter Skeleton Glossary",
+      chapterBlocks: [{ unit_id: UNIT_A, kind: "paragraph", en: "Keep `x0`." }],
+      targets: [{ unit_id: UNIT_A, kind: "paragraph", en: "Keep `x0`." }],
+      provider: "google",
+    });
+
+    // (c): Active GLOSSARY.md emitted after STANDARDS.md with override precedence instruction
+    await translateChapterBatch({
+      glossaryMarkdown: "# Overrides\n\n- `trap` -> 自陷（覆盖特例）",
+      chapterTitle: "Chapter Active Glossary",
+      chapterBlocks: [{ unit_id: UNIT_A, kind: "paragraph", en: "Keep `x0`." }],
+      targets: [{ unit_id: UNIT_A, kind: "paragraph", en: "Keep `x0`." }],
+      provider: "google",
+    });
+
+    expect(capturedSystems).toHaveLength(3);
+
+    for (const sys of [capturedSystems[0]!, capturedSystems[1]!]) {
+      const stdOpenIdx = sys.indexOf('<rule_file name="STANDARDS.md">');
+      expect(stdOpenIdx).toBeGreaterThan(0);
+      expect(sys).toContain("GB/T 1.1-2020");
+      expect(sys).not.toContain('<rule_file name="GLOSSARY.md">');
+      expect(sys).not.toContain("precedence over STANDARDS.md");
+      expect(sys.slice(0, stdOpenIdx)).not.toContain("GLOSSARY.md");
+      expect(sys).toMatch(/<\/translation>$/);
+    }
+    expect(capturedSystems[1]).toBe(capturedSystems[0]);
+
+    const activeSys = capturedSystems[2]!;
+    const stdOpenIdx = activeSys.indexOf('<rule_file name="STANDARDS.md">');
+    const stdCloseIdx = activeSys.indexOf("</rule_file>", stdOpenIdx);
+    const glsOpenIdx = activeSys.indexOf('<rule_file name="GLOSSARY.md">');
+    expect(stdOpenIdx).toBeGreaterThan(0);
+    expect(glsOpenIdx).toBeGreaterThan(stdCloseIdx);
+    expect(activeSys).toContain("precedence over STANDARDS.md");
+    expect(activeSys).toContain("- `trap` -> 自陷（覆盖特例）");
+    expect(activeSys).toMatch(/<\/translation>$/);
+
+    // Direct helper check when standardsMarkdown is explicitly empty
+    const emptyBoth = buildSystemPrompt("", "");
+    expect(emptyBoth).not.toContain("<rule_file");
+    expect(emptyBoth).toMatch(/<\/translation>$/);
   });
 });
