@@ -10,11 +10,13 @@
   },
   "dependencies": {
     "@riscv-cn/schema": "workspace:*",
+    "@tanstack/react-query": "^5.108.3",
     "diff": "^7.0.0",
     "he": "^2.0.0",
     "katex": "^0.16.11",
     "lucide-react": "^0.475.0",
     "minisearch": "^7.2.0",
+    "radix-ui": "^1.8.1",
     "react": "^19.0.0",
     "react-dom": "^19.0.0"
   },
