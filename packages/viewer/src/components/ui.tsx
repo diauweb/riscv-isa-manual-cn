@@ -284,16 +284,16 @@ export const Switch: React.FC<{
   label: React.ReactNode;
   hint?: React.ReactNode;
 }> = ({ checked, onChange, label, hint }) => (
-  <label
-    className={cx(
-      "flex cursor-pointer justify-between gap-3 py-2 sm:py-1.5",
-      hint ? "items-start" : "items-center",
-    )}
+  <div
+    onClick={() => onChange(!checked)}
+    className="flex cursor-pointer items-center justify-between gap-3 rounded-lg px-2 py-2 -mx-2 transition-colors select-none hover:bg-[var(--bg-subtle)]/75 active:bg-[var(--bg-subtle)] sm:py-1.5"
   >
     <span className="min-w-0">
-      <span className="block text-[13.5px] text-[var(--fg)] sm:text-[13px]">{label}</span>
+      <span className="block text-[13.5px] leading-snug text-[var(--fg)] sm:text-[13px]">
+        {label}
+      </span>
       {hint && (
-        <span className="block text-xs leading-snug text-[var(--fg-faint)]">
+        <span className="mt-0.5 block text-[11.5px] leading-snug text-[var(--fg-faint)]">
           {hint}
         </span>
       )}
@@ -302,10 +302,12 @@ export const Switch: React.FC<{
       type="button"
       role="switch"
       aria-checked={checked}
-      onClick={() => onChange(!checked)}
+      onClick={(e) => {
+        e.stopPropagation();
+        onChange(!checked);
+      }}
       className={cx(
         "relative h-5.5 w-10 shrink-0 cursor-pointer rounded-full transition-colors sm:h-5 sm:w-9",
-        Boolean(hint) && "mt-0.5",
         checked ? "bg-[var(--accent)]" : "bg-[var(--line-strong)]",
       )}
     >
@@ -316,7 +318,7 @@ export const Switch: React.FC<{
         )}
       />
     </button>
-  </label>
+  </div>
 );
 
 export const IconButton = React.forwardRef<

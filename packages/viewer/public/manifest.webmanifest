@@ -1,5 +1,5 @@
 {
-  "name": "RISC-V 指令集手册 · 中英双语",
+  "name": "RISC-V 指令集手册",
   "short_name": "RISC-V 手册",
   "description": "RISC-V 指令集手册中英双语社区译本，持续同步上游，支持版本切换与逐段对比。",
   "lang": "zh-CN",

@@ -2,7 +2,16 @@ import { describe, expect, it } from "bun:test";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { DEMO_SITE_INDEX } from "../src/demoData";
-import { collectSnapshotOfflineUrls, extractPackAssetUrls } from "../src/lib/pwa";
+import {
+  DATA_CACHE_NAME,
+  FONT_CACHE_NAME,
+  clearAllOfflineCaches,
+  collectSnapshotOfflineUrls,
+  extractPackAssetUrls,
+  formatCacheBytes,
+  inspectOfflineCache,
+  pruneOfflineCacheToSnapshot,
+} from "../src/lib/pwa";
 import { siteDataVersion } from "../src/utils/dataClient";
 import { buildServiceWorkerScript, shouldPrecacheBundleFile } from "../vite.config";
 
@@ -341,5 +350,97 @@ describe("Service Worker offline & deployment cache semantics", () => {
 
     const searchOffline = await sw.dispatchFetch("https://example.com/manual/data/search.json?v=v2");
     expect(await searchOffline?.json()).toEqual([{ v: "v2" }]);
+  });
+});
+
+describe("offline cache inspection, per-snapshot pruning, and clearing", () => {
+  it("formats cache byte counts readably", () => {
+    expect(formatCacheBytes(0)).toBe("0 B");
+    expect(formatCacheBytes(512)).toBe("512 B");
+    expect(formatCacheBytes(2048)).toBe("2.0 KB");
+    expect(formatCacheBytes(25 * 1024)).toBe("25 KB");
+    expect(formatCacheBytes(26.4 * 1024 * 1024)).toBe("26.4 MB");
+  });
+
+  it("ignores bare auto-seeded index.json, prunes non-current snapshot entries & orphaned assets, and clears data/font caches", async () => {
+    const storage = new MockCacheStorage();
+    const baseHref = "https://example.com/manual/";
+    const targetRelUrls = [
+      "./data/chapters/chap_cur.json",
+      "./data/packs/pack_cur.json",
+      "./data/anchors.json?v=cur",
+      "./data/search.json?v=cur",
+    ];
+
+    const dataCache = await storage.open(DATA_CACHE_NAME);
+    const fontCache = await storage.open(FONT_CACHE_NAME);
+    const shellCache = await storage.open("riscv-cn-shell-keep");
+
+    await shellCache.put("https://example.com/manual/", new Response("<html></html>"));
+    await fontCache.put("https://cdn.jsdelivr.net/npm/lxgw-wenkai-screen-webfont@1.7.0/font.woff2", new Response("fontdata"));
+
+    // Only index.json seeded -> treated as empty user cache (0 B, hasContent=false)
+    await dataCache.put("https://example.com/manual/data/index.json", new Response('{"ok":1}'));
+    const bareStats = await inspectOfflineCache({
+      targetRelUrls,
+      baseHref,
+      dataBaseUrl: "./data",
+      cacheStorage: storage as unknown as CacheStorage,
+    });
+    expect(bareStats.hasContent).toBe(false);
+    expect(bareStats.totalBytes).toBe(0);
+
+    // Populate current snapshot + kept asset + older snapshot + orphaned asset + meta shard
+    await dataCache.put("https://example.com/manual/data/chapters/chap_cur.json", new Response("1234567890"));
+    await dataCache.put(
+      "https://example.com/manual/data/packs/pack_cur.json",
+      new Response('{"html":"<img src=\\"./data/assets/keep.svg\\">"}'),
+    );
+    await dataCache.put("https://example.com/manual/data/assets/keep.svg", new Response("<svg/>"));
+    await dataCache.put("https://example.com/manual/data/anchors.json?v=cur", new Response("{}"));
+    await dataCache.put("https://example.com/manual/data/search.json?v=cur", new Response("[]"));
+
+    const oldPackBody = "x".repeat(200);
+    const oldMetaBody = "m".repeat(100);
+    await dataCache.put("https://example.com/manual/data/packs/pack_old.json", new Response(oldPackBody));
+    await dataCache.put("https://example.com/manual/data/meta/3a.json?v=cur", new Response(oldMetaBody));
+    await dataCache.put("https://example.com/manual/data/assets/orphan.svg", new Response("<svg id='old'/>"));
+
+    const fullStats = await inspectOfflineCache({
+      targetRelUrls,
+      baseHref,
+      dataBaseUrl: "./data",
+      cacheStorage: storage as unknown as CacheStorage,
+    });
+    expect(fullStats.hasContent).toBe(true);
+    expect(fullStats.currentHits).toBe(4);
+    expect(fullStats.currentTotal).toBe(4);
+    expect(fullStats.otherBytes).toBe(300);
+    expect(fullStats.totalBytes).toBeGreaterThan(fullStats.otherBytes);
+
+    // Prune to current snapshot: keeps index + current URLs + keep.svg, drops pack_old, meta, and orphan.svg
+    const removed = await pruneOfflineCacheToSnapshot({
+      targetRelUrls,
+      baseHref,
+      dataBaseUrl: "./data",
+      cacheStorage: storage as unknown as CacheStorage,
+    });
+    expect(removed).toBe(3);
+    expect(await dataCache.match("https://example.com/manual/data/assets/keep.svg")).toBeDefined();
+    expect(await dataCache.match("https://example.com/manual/data/assets/orphan.svg")).toBeUndefined();
+    expect(await dataCache.match("https://example.com/manual/data/packs/pack_old.json")).toBeUndefined();
+
+    const prunedStats = await inspectOfflineCache({
+      targetRelUrls,
+      baseHref,
+      dataBaseUrl: "./data",
+      cacheStorage: storage as unknown as CacheStorage,
+    });
+    expect(prunedStats.otherBytes).toBe(0);
+    expect(prunedStats.currentHits).toBe(4);
+
+    // Clear all offline caches: wipes data + font caches, preserves shell cache
+    await clearAllOfflineCaches(storage as unknown as CacheStorage);
+    expect(await storage.keys()).toEqual(["riscv-cn-shell-keep"]);
   });
 });
