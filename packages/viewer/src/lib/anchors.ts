@@ -1,5 +1,5 @@
 import type { AnchorIndex, VolumeId } from "../types";
-import { fetchAnchorIndex, getActiveDataVersion } from "../utils/dataClient";
+import { fetchAnchorIndex, getActiveDataVersion, queryClient } from "../utils/dataClient";
 
 export interface AnchorTarget {
   volume: VolumeId;
@@ -8,10 +8,8 @@ export interface AnchorTarget {
   anchorId: string;
 }
 
-const anchorMapCache = new Map<string, Promise<Map<string, AnchorTarget>>>();
-
 export function resetAnchorCacheForTest(): void {
-  anchorMapCache.clear();
+  queryClient.removeQueries({ queryKey: ["anchorMap"] });
 }
 
 function buildMap(index: AnchorIndex): Map<string, AnchorTarget> {
@@ -39,23 +37,11 @@ export async function lookupAnchor(
   id: string,
   demoMode: boolean,
 ): Promise<AnchorTarget | null> {
-  const key = demoMode ? "demo" : `live:${getActiveDataVersion() ?? ""}`;
-  let pending = anchorMapCache.get(key);
-  if (!pending) {
-    if (!demoMode) {
-      for (const existing of anchorMapCache.keys()) {
-        if (existing.startsWith("live:")) anchorMapCache.delete(existing);
-      }
-    }
-    pending = fetchAnchorIndex(demoMode)
-      .then(buildMap)
-      .catch((err) => {
-        anchorMapCache.delete(key);
-        throw err;
-      });
-    anchorMapCache.set(key, pending);
-  }
-  const map = await pending;
+  const version = demoMode ? "demo" : (getActiveDataVersion() ?? "");
+  const map = await queryClient.fetchQuery({
+    queryKey: ["anchorMap", demoMode ? "demo" : "live", version] as const,
+    queryFn: async () => buildMap(await fetchAnchorIndex(demoMode)),
+  });
   return map.get(id) ?? null;
 }
 

@@ -1,3 +1,4 @@
+import { QueryClient, queryOptions } from "@tanstack/react-query";
 import {
   DEMO_ANCHORS,
   DEMO_META_SHARDS,
@@ -29,12 +30,19 @@ export class DataNotFoundError extends Error {
 
 export const DATA_BASE_URL = (import.meta.env.VITE_DATA_URL || "./data").replace(/\/+$/, "");
 
-const treeCache = new Map<string, SiteTree>();
-const structureCache = new Map<string, ChapterStructure>();
-const packCache = new Map<string, ChapterUnitPack>();
-const metaShardCache = new Map<string, UnitMetaShard>();
-let anchorIndexCache: AnchorIndex | null = null;
-let searchCache: SearchEntry[] | null = null;
+export const queryClient = new QueryClient({
+  defaultOptions: {
+    queries: {
+      staleTime: Infinity,
+      gcTime: 30 * 60 * 1000,
+      retry: false,
+      refetchOnWindowFocus: false,
+      refetchOnReconnect: false,
+      networkMode: "always",
+    },
+  },
+});
+
 let activeDataVersion: string | null = null;
 
 /** Derives a deployment-scoped cache key from `SiteIndex` for unhashed JSON endpoints. */
@@ -51,19 +59,22 @@ export function getActiveDataVersion(): string | null {
 export function setActiveDataVersion(version: string | null): void {
   if (activeDataVersion === version) return;
   activeDataVersion = version;
-  metaShardCache.clear();
-  anchorIndexCache = null;
-  searchCache = null;
+  // Invalidate only unhashed versioned query families; content-hashed bundles stay cached.
+  queryClient.removeQueries({ queryKey: ["anchors"] });
+  queryClient.removeQueries({ queryKey: ["anchorMap"] });
+  queryClient.removeQueries({ queryKey: ["search"] });
+  queryClient.removeQueries({ queryKey: ["meta"] });
+  queryClient.removeQueries({ queryKey: ["unitMeta"] });
+  queryClient.removeQueries({ queryKey: ["compareLineage"] });
 }
 
 export function resetDataClientCachesForTest(): void {
-  treeCache.clear();
-  structureCache.clear();
-  packCache.clear();
-  metaShardCache.clear();
-  anchorIndexCache = null;
-  searchCache = null;
+  queryClient.clear();
   activeDataVersion = null;
+}
+
+function resolvedVersionKey(demoMode: boolean, dataVersion?: string): string {
+  return demoMode ? "demo" : (dataVersion ?? activeDataVersion ?? "");
 }
 
 function versionedUrl(relPath: string): string {
@@ -109,6 +120,22 @@ export function getDemoSiteIndex(): SiteIndex {
   return DEMO_SITE_INDEX;
 }
 
+export function siteTreeQueryOptions(treeHash: string, demoMode: boolean) {
+  return queryOptions({
+    queryKey: ["tree", demoMode ? "demo" : "live", treeHash] as const,
+    queryFn: async (): Promise<SiteTree> => {
+      if (demoMode) {
+        const demo = DEMO_TREES[treeHash];
+        if (!demo) {
+          throw new DataNotFoundError(`Demo site tree not found: ${treeHash}`);
+        }
+        return demo;
+      }
+      return fetchJson<SiteTree>(`${DATA_BASE_URL}/trees/${treeHash}.json`);
+    },
+  });
+}
+
 export async function fetchSiteTree(
   treeHash: string,
   index: SiteIndex | null,
@@ -120,56 +147,53 @@ export async function fetchSiteTree(
       volumes: index.default_volumes,
     };
   }
-  if (demoMode) {
-    const demo = DEMO_TREES[treeHash];
-    if (!demo) {
-      throw new DataNotFoundError(`Demo site tree not found: ${treeHash}`);
-    }
-    return demo;
-  }
-  const cached = treeCache.get(treeHash);
-  if (cached) return cached;
-  const tree = await fetchJson<SiteTree>(`${DATA_BASE_URL}/trees/${treeHash}.json`);
-  treeCache.set(treeHash, tree);
-  return tree;
+  return queryClient.fetchQuery(siteTreeQueryOptions(treeHash, demoMode));
+}
+
+export function chapterStructureQueryOptions(structHash: string, demoMode: boolean) {
+  return queryOptions({
+    queryKey: ["structure", demoMode ? "demo" : "live", structHash] as const,
+    queryFn: async (): Promise<ChapterStructure> => {
+      if (demoMode) {
+        const demo = DEMO_STRUCTURES[structHash];
+        if (!demo) {
+          throw new DataNotFoundError(`Demo chapter structure not found: ${structHash}`);
+        }
+        return demo;
+      }
+      return fetchJson<ChapterStructure>(`${DATA_BASE_URL}/chapters/${structHash}.json`);
+    },
+  });
 }
 
 export async function fetchChapterStructure(
   structHash: string,
   demoMode: boolean,
 ): Promise<ChapterStructure> {
-  if (demoMode) {
-    const demo = DEMO_STRUCTURES[structHash];
-    if (!demo) {
-      throw new DataNotFoundError(`Demo chapter structure not found: ${structHash}`);
-    }
-    return demo;
-  }
-  const cached = structureCache.get(structHash);
-  if (cached) return cached;
-  const structure = await fetchJson<ChapterStructure>(
-    `${DATA_BASE_URL}/chapters/${structHash}.json`,
-  );
-  structureCache.set(structHash, structure);
-  return structure;
+  return queryClient.fetchQuery(chapterStructureQueryOptions(structHash, demoMode));
+}
+
+export function chapterUnitPackQueryOptions(packHash: string, demoMode: boolean) {
+  return queryOptions({
+    queryKey: ["pack", demoMode ? "demo" : "live", packHash] as const,
+    queryFn: async (): Promise<ChapterUnitPack> => {
+      if (demoMode) {
+        const demo = DEMO_PACKS[packHash];
+        if (!demo) {
+          throw new DataNotFoundError(`Demo chapter unit pack not found: ${packHash}`);
+        }
+        return demo;
+      }
+      return fetchJson<ChapterUnitPack>(`${DATA_BASE_URL}/packs/${packHash}.json`);
+    },
+  });
 }
 
 export async function fetchChapterUnitPack(
   packHash: string,
   demoMode: boolean,
 ): Promise<ChapterUnitPack> {
-  if (demoMode) {
-    const demo = DEMO_PACKS[packHash];
-    if (!demo) {
-      throw new DataNotFoundError(`Demo chapter unit pack not found: ${packHash}`);
-    }
-    return demo;
-  }
-  const cached = packCache.get(packHash);
-  if (cached) return cached;
-  const pack = await fetchJson<ChapterUnitPack>(`${DATA_BASE_URL}/packs/${packHash}.json`);
-  packCache.set(packHash, pack);
-  return pack;
+  return queryClient.fetchQuery(chapterUnitPackQueryOptions(packHash, demoMode));
 }
 
 export function resolveChapter(
@@ -205,47 +229,92 @@ export function resolveChapter(
   };
 }
 
+export function resolvedChapterQueryOptions(
+  entry: Pick<SiteChapterEntry, "struct_hash" | "pack_hash">,
+  demoMode: boolean,
+) {
+  return queryOptions({
+    queryKey: ["chapter", demoMode ? "demo" : "live", entry.struct_hash, entry.pack_hash] as const,
+    queryFn: async (): Promise<ResolvedChapter> => {
+      const [structure, pack] = await Promise.all([
+        fetchChapterStructure(entry.struct_hash, demoMode),
+        fetchChapterUnitPack(entry.pack_hash, demoMode),
+      ]);
+      return resolveChapter(structure, pack);
+    },
+  });
+}
+
 export async function fetchResolvedChapter(
   entry: SiteChapterEntry,
   demoMode: boolean,
 ): Promise<ResolvedChapter> {
-  const [structure, pack] = await Promise.all([
-    fetchChapterStructure(entry.struct_hash, demoMode),
-    fetchChapterUnitPack(entry.pack_hash, demoMode),
-  ]);
-  return resolveChapter(structure, pack);
+  return queryClient.fetchQuery(resolvedChapterQueryOptions(entry, demoMode));
+}
+
+export function anchorIndexQueryOptions(demoMode: boolean, dataVersion?: string) {
+  const versionKey = resolvedVersionKey(demoMode, dataVersion);
+  return queryOptions({
+    queryKey: ["anchors", demoMode ? "demo" : "live", versionKey] as const,
+    queryFn: async (): Promise<AnchorIndex> => {
+      if (demoMode) {
+        return DEMO_ANCHORS;
+      }
+      return fetchJson<AnchorIndex>(versionedUrl("anchors.json"));
+    },
+  });
 }
 
 export async function fetchAnchorIndex(demoMode: boolean): Promise<AnchorIndex> {
-  if (demoMode) {
-    return DEMO_ANCHORS;
-  }
-  if (anchorIndexCache) return anchorIndexCache;
-  const anchors = await fetchJson<AnchorIndex>(versionedUrl("anchors.json"));
-  anchorIndexCache = anchors;
-  return anchors;
+  return queryClient.fetchQuery(anchorIndexQueryOptions(demoMode));
+}
+
+export function unitMetaShardQueryOptions(
+  prefix: string,
+  demoMode: boolean,
+  dataVersion?: string,
+) {
+  const versionKey = resolvedVersionKey(demoMode, dataVersion);
+  return queryOptions({
+    queryKey: ["meta", demoMode ? "demo" : "live", versionKey, prefix] as const,
+    queryFn: async (): Promise<UnitMetaShard | null> => {
+      if (demoMode) {
+        return DEMO_META_SHARDS[prefix] ?? null;
+      }
+      try {
+        return await fetchJson<UnitMetaShard>(versionedUrl(`meta/${prefix}.json`));
+      } catch (err) {
+        if (err instanceof DataNotFoundError) {
+          return null;
+        }
+        throw err;
+      }
+    },
+  });
 }
 
 export async function fetchUnitMetaShard(
   prefix: string,
   demoMode: boolean,
 ): Promise<UnitMetaShard | null> {
-  if (demoMode) {
-    return DEMO_META_SHARDS[prefix] ?? null;
-  }
-  let shard = metaShardCache.get(prefix);
-  if (!shard) {
-    try {
-      shard = await fetchJson<UnitMetaShard>(versionedUrl(`meta/${prefix}.json`));
-      metaShardCache.set(prefix, shard);
-    } catch (err) {
-      if (err instanceof DataNotFoundError) {
-        return null;
-      }
-      throw err;
-    }
-  }
-  return shard;
+  return queryClient.fetchQuery(unitMetaShardQueryOptions(prefix, demoMode));
+}
+
+export function unitMetaQueryOptions(
+  unitId: string,
+  demoMode: boolean,
+  dataVersion?: string,
+) {
+  const versionKey = resolvedVersionKey(demoMode, dataVersion);
+  return queryOptions({
+    queryKey: ["unitMeta", demoMode ? "demo" : "live", versionKey, unitId] as const,
+    queryFn: async (): Promise<UnitMeta | null> => {
+      if (!unitId) return null;
+      const prefix = unitId.slice(0, 2);
+      const shard = await fetchUnitMetaShard(prefix, demoMode);
+      return shard?.[unitId] ?? null;
+    },
+  });
 }
 
 export async function fetchUnitMeta(
@@ -257,12 +326,19 @@ export async function fetchUnitMeta(
   return shard?.[unitId] ?? null;
 }
 
+export function searchIndexQueryOptions(demoMode: boolean, dataVersion?: string) {
+  const versionKey = resolvedVersionKey(demoMode, dataVersion);
+  return queryOptions({
+    queryKey: ["search", demoMode ? "demo" : "live", versionKey] as const,
+    queryFn: async (): Promise<SearchEntry[]> => {
+      if (demoMode) {
+        return DEMO_SEARCH_ENTRIES;
+      }
+      return fetchJson<SearchEntry[]>(versionedUrl("search.json"));
+    },
+  });
+}
+
 export async function fetchSearchIndex(demoMode: boolean): Promise<SearchEntry[]> {
-  if (demoMode) {
-    return DEMO_SEARCH_ENTRIES;
-  }
-  if (searchCache) return searchCache;
-  const entries = await fetchJson<SearchEntry[]>(versionedUrl("search.json"));
-  searchCache = entries;
-  return entries;
+  return queryClient.fetchQuery(searchIndexQueryOptions(demoMode));
 }

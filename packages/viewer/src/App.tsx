@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useQuery } from "@tanstack/react-query";
 import { ChevronDown, ChevronUp } from "lucide-react";
 import type {
   ResolvedChapter,
@@ -11,12 +12,13 @@ import type {
 } from "./types";
 import {
   DataNotFoundError,
-  fetchResolvedChapter,
   fetchSiteIndex,
-  fetchSiteTree,
   fetchUnitMetaShard,
   getDemoSiteIndex,
+  queryClient,
+  resolvedChapterQueryOptions,
   siteDataVersion,
+  siteTreeQueryOptions,
 } from "./utils/dataClient";
 import { buildCompareRows } from "./utils/diff";
 import { absoluteUrl, formatHash, parseHash, useHashRoute, type Route } from "./lib/route";
@@ -56,55 +58,35 @@ function useSiteTree(
   index: SiteIndex | null,
   demoMode: boolean,
   recoverStaleIndex: () => Promise<boolean>,
-  recoveryEpoch: number,
+  recovering: boolean,
 ): { volumes: SiteVolume[]; loading: boolean; error: string | null } {
   const isDefault = Boolean(index && treeHash && treeHash === index.default_tree_hash);
-  const [state, setState] = useState<{
-    hash?: string;
-    volumes: SiteVolume[];
-    loading: boolean;
-    error: string | null;
-  }>({ volumes: [], loading: false, error: null });
+  const enabled = Boolean(treeHash && !isDefault);
+  const query = useQuery({
+    ...siteTreeQueryOptions(treeHash ?? "", demoMode),
+    enabled,
+  });
 
+  const isStaleNotFound = enabled && !demoMode && query.error instanceof DataNotFoundError;
   useEffect(() => {
-    if (!treeHash || isDefault) {
-      setState({ hash: treeHash, volumes: [], loading: false, error: null });
-      return;
+    if (isStaleNotFound) {
+      void recoverStaleIndex();
     }
-    let cancelled = false;
-    setState((s) => ({ ...s, hash: treeHash, loading: true, error: null }));
-    fetchSiteTree(treeHash, index, demoMode)
-      .then(
-        (tree) =>
-          !cancelled &&
-          setState({ hash: treeHash, volumes: tree.volumes, loading: false, error: null }),
-      )
-      .catch(async (err) => {
-        if (cancelled) return;
-        if (!demoMode && err instanceof DataNotFoundError) {
-          const recovered = await recoverStaleIndex();
-          if (cancelled || recovered) return;
-        }
-        setState({
-          hash: treeHash,
-          volumes: [],
-          loading: false,
-          error: err instanceof Error ? err.message : String(err),
-        });
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [treeHash, isDefault, index, demoMode, recoverStaleIndex, recoveryEpoch]);
+  }, [isStaleNotFound, recoverStaleIndex]);
 
   if (isDefault && index) {
     return { volumes: index.default_volumes, loading: false, error: null };
   }
-  const fresh = state.hash === treeHash;
+  if (!enabled) {
+    return { volumes: [], loading: false, error: null };
+  }
+  if (recovering && isStaleNotFound) {
+    return { volumes: [], loading: true, error: null };
+  }
   return {
-    volumes: fresh ? state.volumes : [],
-    loading: Boolean(treeHash) && (!fresh || state.loading),
-    error: fresh ? state.error : null,
+    volumes: query.data?.volumes ?? [],
+    loading: query.isPending,
+    error: query.error ? (query.error instanceof Error ? query.error.message : String(query.error)) : null,
   };
 }
 
@@ -112,49 +94,31 @@ function useResolvedChapter(
   entry: SiteChapterEntry | undefined,
   demoMode: boolean,
   recoverStaleIndex: () => Promise<boolean>,
-  recoveryEpoch: number,
+  recovering: boolean,
 ) {
-  const key = entry ? `${entry.struct_hash}:${entry.pack_hash}` : undefined;
-  const [state, setState] = useState<{
-    key?: string;
-    bundle: ResolvedChapter | null;
-    loading: boolean;
-    error: string | null;
-  }>({ bundle: null, loading: false, error: null });
+  const enabled = Boolean(entry);
+  const query = useQuery({
+    ...resolvedChapterQueryOptions(entry ?? { struct_hash: "", pack_hash: "" }, demoMode),
+    enabled,
+  });
 
+  const isStaleNotFound = enabled && !demoMode && query.error instanceof DataNotFoundError;
   useEffect(() => {
-    if (!entry || !key) {
-      setState({ bundle: null, loading: false, error: null });
-      return;
+    if (isStaleNotFound) {
+      void recoverStaleIndex();
     }
-    let cancelled = false;
-    setState((s) => ({ ...s, key, loading: true, error: null }));
-    fetchResolvedChapter(entry, demoMode)
-      .then((bundle) => !cancelled && setState({ key, bundle, loading: false, error: null }))
-      .catch(async (err) => {
-        if (cancelled) return;
-        if (!demoMode && err instanceof DataNotFoundError) {
-          const recovered = await recoverStaleIndex();
-          if (cancelled || recovered) return;
-        }
-        setState({
-          key,
-          bundle: null,
-          loading: false,
-          error: err instanceof Error ? err.message : String(err),
-        });
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [entry, key, demoMode, recoverStaleIndex, recoveryEpoch]);
+  }, [isStaleNotFound, recoverStaleIndex]);
 
-  // Never hand out a stale chapter for a different structure/pack key.
-  const fresh = state.key === key;
+  if (!enabled) {
+    return { bundle: null, loading: false, error: null };
+  }
+  if (recovering && isStaleNotFound) {
+    return { bundle: null, loading: true, error: null };
+  }
   return {
-    bundle: fresh ? state.bundle : null,
-    loading: Boolean(key) && (!fresh || state.loading),
-    error: fresh ? state.error : null,
+    bundle: query.data ?? null,
+    loading: query.isPending,
+    error: query.error ? (query.error instanceof Error ? query.error.message : String(query.error)) : null,
   };
 }
 
@@ -165,57 +129,44 @@ function useCompareLineage(
   demoMode: boolean,
   dataVersion: string,
 ): Map<string, string> | undefined {
-  const lineageKey =
-    comparing && baseBundle && targetBundle
-      ? `${dataVersion}:${baseBundle.struct_hash}:${baseBundle.pack_hash}:${targetBundle.struct_hash}:${targetBundle.pack_hash}`
-      : undefined;
-  const [state, setState] = useState<{ key?: string; map?: Map<string, string> }>({});
-
-  useEffect(() => {
-    if (!lineageKey || !baseBundle || !targetBundle) {
-      setState({});
-      return;
-    }
-    const prefixes = new Set<string>();
+  const prefixes = useMemo(() => {
+    if (!comparing || !baseBundle || !targetBundle) return [];
+    const set = new Set<string>();
     for (const uid of Object.keys(targetBundle.units)) {
-      if (!baseBundle.units[uid]) prefixes.add(uid.slice(0, 2));
+      if (!baseBundle.units[uid]) set.add(uid.slice(0, 2));
     }
     for (const uid of Object.keys(baseBundle.units)) {
-      if (!targetBundle.units[uid]) prefixes.add(uid.slice(0, 2));
+      if (!targetBundle.units[uid]) set.add(uid.slice(0, 2));
     }
-    if (prefixes.size === 0) {
-      setState({ key: lineageKey, map: undefined });
-      return;
-    }
-    let cancelled = false;
-    Promise.all([...prefixes].map((p) => fetchUnitMetaShard(p, demoMode).catch(() => null)))
-      .then((shards) => {
-        if (cancelled) return;
-        const map = new Map<string, string>();
-        for (const shard of shards) {
-          if (!shard) continue;
-          for (const meta of Object.values(shard)) {
-            if (meta.prev_unit_id && meta.prev_unit_id !== meta.unit_id) {
-              map.set(meta.unit_id, meta.prev_unit_id);
-            }
-            for (const h of meta.upstream_history) {
-              if (h.prev_unit_id && h.prev_unit_id !== h.unit_id) {
-                map.set(h.unit_id, h.prev_unit_id);
-              }
+    return [...set].sort();
+  }, [comparing, baseBundle, targetBundle]);
+
+  const query = useQuery({
+    queryKey: ["compareLineage", demoMode ? "demo" : "live", dataVersion, ...prefixes] as const,
+    enabled: prefixes.length > 0,
+    queryFn: async () => {
+      const shards = await Promise.all(
+        prefixes.map((p) => fetchUnitMetaShard(p, demoMode).catch(() => null)),
+      );
+      const map = new Map<string, string>();
+      for (const shard of shards) {
+        if (!shard) continue;
+        for (const meta of Object.values(shard)) {
+          if (meta.prev_unit_id && meta.prev_unit_id !== meta.unit_id) {
+            map.set(meta.unit_id, meta.prev_unit_id);
+          }
+          for (const h of meta.upstream_history) {
+            if (h.prev_unit_id && h.prev_unit_id !== h.unit_id) {
+              map.set(h.unit_id, h.prev_unit_id);
             }
           }
         }
-        setState({ key: lineageKey, map });
-      })
-      .catch(() => {
-        if (!cancelled) setState({ key: lineageKey, map: undefined });
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [lineageKey, baseBundle, targetBundle, demoMode]);
+      }
+      return map;
+    },
+  });
 
-  return state.key === lineageKey ? state.map : undefined;
+  return prefixes.length > 0 ? query.data : undefined;
 }
 
 function findSnapshotStrict(index: SiteIndex, ref: string | undefined): SiteSnapshot | undefined {
@@ -241,11 +192,22 @@ function captureReadingPosition(): { id: string; top: number } | null {
 // ---------------------------------------------------------------------------
 
 export const App: React.FC = () => {
-  const [index, setIndex] = useState<SiteIndex | null>(null);
-  const [indexLoading, setIndexLoading] = useState(true);
-  const [indexError, setIndexError] = useState<string | null>(null);
   const [demoMode, setDemoMode] = useState(false);
-  const [recoveryEpoch, setRecoveryEpoch] = useState(0);
+  const [recovering, setRecovering] = useState(false);
+  const siteIndexQuery = useQuery({
+    queryKey: ["siteIndex"],
+    queryFn: () => fetchSiteIndex(),
+    enabled: !demoMode,
+  });
+  const index = demoMode ? getDemoSiteIndex() : (siteIndexQuery.data ?? null);
+  const indexLoading = !demoMode && siteIndexQuery.isPending;
+  const indexError =
+    !demoMode && siteIndexQuery.error
+      ? siteIndexQuery.error instanceof Error
+        ? siteIndexQuery.error.message
+        : String(siteIndexQuery.error)
+      : null;
+
   const indexRef = useRef<SiteIndex | null>(null);
   indexRef.current = index;
   const recoveryInFlight = useRef<Promise<boolean> | null>(null);
@@ -266,14 +228,17 @@ export const App: React.FC = () => {
       return Promise.resolve(false);
     }
     lastRecoveryAt.current = now;
+    setRecovering(true);
     const prevVersion = indexRef.current ? siteDataVersion(indexRef.current) : null;
     const task = fetchSiteIndex({ bustCache: true })
       .then((fresh) => {
         const nextVersion = siteDataVersion(fresh);
         if (nextVersion !== prevVersion) {
           indexRef.current = fresh;
-          setIndex(fresh);
-          setRecoveryEpoch((n) => n + 1);
+          queryClient.setQueryData(["siteIndex"], fresh);
+          void queryClient.resetQueries({
+            predicate: (q) => q.state.status === "error",
+          });
           return true;
         }
         return false;
@@ -281,6 +246,7 @@ export const App: React.FC = () => {
       .catch(() => false)
       .finally(() => {
         recoveryInFlight.current = null;
+        setRecovering(false);
       });
     recoveryInFlight.current = task;
     return task;
@@ -301,25 +267,6 @@ export const App: React.FC = () => {
     setToast(msg);
     window.clearTimeout(toastTimer.current);
     toastTimer.current = window.setTimeout(() => setToast(null), 1800);
-  }, []);
-
-  // ------------------------------------------------------------ index load
-  useEffect(() => {
-    let cancelled = false;
-    fetchSiteIndex()
-      .then((idx) => {
-        if (!cancelled) setIndex(idx);
-      })
-      .catch((err) => {
-        if (cancelled) return;
-        setIndexError(
-          err instanceof DataNotFoundError || err instanceof Error ? err.message : String(err),
-        );
-      })
-      .finally(() => !cancelled && setIndexLoading(false));
-    return () => {
-      cancelled = true;
-    };
   }, []);
 
   useEffect(() => {
@@ -344,14 +291,14 @@ export const App: React.FC = () => {
     index,
     demoMode,
     recoverStaleIndex,
-    recoveryEpoch,
+    recovering,
   );
   const baseTree = useSiteTree(
     comparing ? baseSnapshot?.tree_hash : undefined,
     index,
     demoMode,
     recoverStaleIndex,
-    recoveryEpoch,
+    recovering,
   );
 
   const volumes = useMemo(
@@ -377,13 +324,13 @@ export const App: React.FC = () => {
     route.page === "chapter" ? chapter : undefined,
     demoMode,
     recoverStaleIndex,
-    recoveryEpoch,
+    recovering,
   );
   const base = useResolvedChapter(
     comparing ? baseChapter : undefined,
     demoMode,
     recoverStaleIndex,
-    recoveryEpoch,
+    recovering,
   );
   const lineageMap = useCompareLineage(
     comparing,
@@ -720,10 +667,7 @@ export const App: React.FC = () => {
     return (
       <SetupWelcome
         errorMessage={indexError}
-        onLoadDemo={() => {
-          setDemoMode(true);
-          setIndex(getDemoSiteIndex());
-        }}
+        onLoadDemo={() => setDemoMode(true)}
       />
     );
   }

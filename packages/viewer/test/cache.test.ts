@@ -180,6 +180,52 @@ describe("viewer dataClient browser & CDN cache handling", () => {
     expect(requestedUrls).toContain(`./data/meta/3a.json?v=${verB}`);
     expect(requestedUrls.filter((u) => u === `./data/packs/${packHash}.json`)).toHaveLength(1);
   });
+
+  it("deduplicates concurrent in-flight requests for the same resource", async () => {
+    const packHash = "fedcba9876543210";
+    let packCalls = 0;
+    let searchCalls = 0;
+
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url.startsWith("./data/index.json")) {
+        return new Response(JSON.stringify(makeSiteIndex()), { status: 200 });
+      }
+      if (url.startsWith(`./data/packs/${packHash}.json`)) {
+        packCalls += 1;
+        await Bun.sleep(10);
+        const payload: ChapterUnitPack = {
+          pack_hash: packHash,
+          volume_id: "unpriv",
+          chapter_id: "rv32i",
+          units: {},
+        };
+        return new Response(JSON.stringify(payload), { status: 200 });
+      }
+      if (url.startsWith("./data/search.json")) {
+        searchCalls += 1;
+        await Bun.sleep(10);
+        const payload: SearchEntry[] = [];
+        return new Response(JSON.stringify(payload), { status: 200 });
+      }
+      return new Response("Not Found", { status: 404 });
+    }) as typeof fetch;
+
+    await fetchSiteIndex();
+    const [p1, p2] = await Promise.all([
+      fetchChapterUnitPack(packHash, false),
+      fetchChapterUnitPack(packHash, false),
+    ]);
+    const [s1, s2] = await Promise.all([
+      fetchSearchIndex(false),
+      fetchSearchIndex(false),
+    ]);
+
+    expect(p1).toBe(p2);
+    expect(s1).toBe(s2);
+    expect(packCalls).toBe(1);
+    expect(searchCalls).toBe(1);
+  });
 });
 
 describe("Cloudflare Rocket Loader HTML compatibility", () => {
