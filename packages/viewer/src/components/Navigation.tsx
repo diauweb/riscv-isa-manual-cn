@@ -281,7 +281,7 @@ export const BookNav: React.FC<BookNavProps> = (props) => {
                 onCloseMobile();
               }
             }}
-            className="slide-in-left absolute inset-y-0 left-0 h-dvh w-[19.5rem] max-w-[86vw] bg-[var(--bg)] pl-[env(safe-area-inset-left)] shadow-xl"
+            className="slide-in-left absolute inset-y-0 left-0 h-dvh w-[19.5rem] max-w-[86vw] bg-[var(--bg)] pt-[env(safe-area-inset-top)] pl-[env(safe-area-inset-left)] shadow-xl"
           >
             <BookNavContent
               {...props}

@@ -20,6 +20,7 @@ import {
 } from "./utils/dataClient";
 import { buildCompareRows } from "./utils/diff";
 import { absoluteUrl, formatHash, parseHash, useHashRoute, type Route } from "./lib/route";
+import { seedOfflineIndex } from "./lib/pwa";
 import { useReaderSettings, type ReaderSettings } from "./lib/settings";
 import {
   cleanChapterTitle,
@@ -320,6 +321,12 @@ export const App: React.FC = () => {
       cancelled = true;
     };
   }, []);
+
+  useEffect(() => {
+    if (index && !demoMode) {
+      void seedOfflineIndex(index);
+    }
+  }, [index, demoMode]);
 
   // ------------------------------------------------------ route resolution
   const snapshot = useMemo(

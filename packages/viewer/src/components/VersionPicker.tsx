@@ -35,6 +35,7 @@ export const VersionPicker: React.FC<VersionPickerProps> = ({
     <Popover
       align={align}
       ariaLabel="切换版本"
+      mobileTitle="切换版本"
       className="flex min-w-0 shrink"
       panelClassName="w-full sm:w-[24rem]"
       trigger={({ open, toggle }) => (
@@ -60,7 +61,12 @@ export const VersionPicker: React.FC<VersionPickerProps> = ({
           <span className={cx("min-w-0 truncate", !value.ratified_tag && "font-mono")}>
             {snapshotLabel(value)}
           </span>
-          <ChevronDown className="h-3.5 w-3.5 shrink-0 text-[var(--fg-faint)]" />
+          <ChevronDown
+            className={cx(
+              "h-3.5 w-3.5 shrink-0 text-[var(--fg-faint)] transition-transform",
+              open && "rotate-180",
+            )}
+          />
         </button>
       )}
     >
@@ -129,7 +135,7 @@ const VersionList: React.FC<{
   const shown = list.slice(0, 300);
 
   return (
-    <div className="flex max-h-[min(34rem,calc(100dvh-7rem))] flex-col">
+    <div className="flex max-h-[min(34rem,calc(100dvh-8rem))] min-h-0 flex-1 flex-col">
       <div className="space-y-2.5 border-b border-[var(--line)] p-3">
         <div className="flex rounded-lg bg-[var(--bg-subtle)] p-0.5 text-[13px]">
           {(

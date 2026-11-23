@@ -261,8 +261,16 @@ export const ChapterPage: React.FC<ChapterPageProps> = ({
         <div className="flex items-start gap-3 rounded-lg bg-[var(--del-bg)] px-4 py-3 text-sm text-[var(--fg-muted)]">
           <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-[var(--del-line)]" />
           <div>
-            <div className="font-medium text-[var(--fg)]">章节加载失败</div>
-            <div className="mt-1 font-mono text-xs">{error}</div>
+            <div className="font-medium text-[var(--fg)]">
+              {typeof navigator !== "undefined" && !navigator.onLine
+                ? "离线状态下未找到该章节缓存"
+                : "章节加载失败"}
+            </div>
+            <div className="mt-1 text-xs">
+              {typeof navigator !== "undefined" && !navigator.onLine
+                ? "联网浏览过的章节会自动离线可用，也可在右上角「阅读设置」中一键缓存当前整本手册。"
+                : <span className="font-mono">{error}</span>}
+            </div>
           </div>
         </div>
       ) : compare ? (

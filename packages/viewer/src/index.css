@@ -216,11 +216,26 @@ html[data-font-size="lg"] {
   animation: slide-in-up 190ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
+@keyframes slide-in-down {
+  from {
+    transform: translateY(-28px);
+    opacity: 0;
+  }
+  to {
+    transform: none;
+    opacity: 1;
+  }
+}
+.slide-in-down {
+  animation: slide-in-down 190ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
 @media (prefers-reduced-motion: reduce) {
   .pop-in,
   .slide-in-right,
   .slide-in-left,
   .slide-in-up,
+  .slide-in-down,
   .fade-in,
   .doc-flash {
     animation: none !important;

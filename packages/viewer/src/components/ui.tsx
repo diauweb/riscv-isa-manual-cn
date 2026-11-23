@@ -73,9 +73,27 @@ export const Kbd: React.FC<{ children: React.ReactNode; className?: string }> = 
   </kbd>
 );
 
+function isInsideOverflowingScrollArea(
+  target: EventTarget | null,
+  boundary: HTMLElement | null,
+): boolean {
+  let el = target instanceof HTMLElement ? target : null;
+  while (el && el !== boundary) {
+    if (el.hasAttribute("data-sheet-handle") || el.hasAttribute("data-sheet-header")) {
+      return false;
+    }
+    if (el.scrollHeight > el.clientHeight + 1) {
+      const oy = window.getComputedStyle(el).overflowY;
+      if (oy === "auto" || oy === "scroll") return true;
+    }
+    el = el.parentElement;
+  }
+  return false;
+}
+
 /**
  * Click-to-open popover anchored to its trigger on desktop, and presented as a
- * viewport-safe bottom sheet on mobile (`< 640px`).
+ * top-down sheet on mobile (`< 640px`) matching top-bar trigger placement.
  */
 export const Popover: React.FC<{
   trigger: (props: { open: boolean; toggle: () => void }) => React.ReactNode;
@@ -87,12 +105,29 @@ export const Popover: React.FC<{
   ariaLabel?: string;
 }> = ({ trigger, children, align = "left", className, panelClassName, mobileTitle, ariaLabel }) => {
   const [open, setOpen] = useState(false);
+  const [vvMaxHeight, setVvMaxHeight] = useState<number | null>(null);
   const ref = useRef<HTMLDivElement>(null);
   const sheetRef = useRef<HTMLDivElement>(null);
-  const touchStartY = useRef<number | null>(null);
+  const touchStart = useRef<{ x: number; y: number; inScroll: boolean } | null>(null);
   const isMobile = useMediaQuery("(max-width: 639px)");
 
   useBodyScrollLock(open && isMobile);
+
+  useEffect(() => {
+    if (!open || !isMobile) {
+      setVvMaxHeight(null);
+      return;
+    }
+    const vv = window.visualViewport;
+    if (!vv) return;
+    const sync = () => setVvMaxHeight(Math.max(220, Math.floor(vv.height - 16)));
+    sync();
+    vv.addEventListener("resize", sync);
+    return () => {
+      vv.removeEventListener("resize", sync);
+      setVvMaxHeight(null);
+    };
+  }, [open, isMobile]);
 
   useEffect(() => {
     if (!open) return;
@@ -114,6 +149,7 @@ export const Popover: React.FC<{
   }, [open]);
 
   const close = () => setOpen(false);
+  const headerTitle = mobileTitle ?? ariaLabel;
 
   return (
     <div ref={ref} className={cx("relative", className)}>
@@ -121,49 +157,66 @@ export const Popover: React.FC<{
       {open &&
         (isMobile
           ? createPortal(
-              <div className="fixed inset-0 z-[58] flex flex-col justify-end sm:hidden">
-                <div className="fade-in absolute inset-0 bg-black/30" onClick={close} />
+              <div className="fixed inset-0 z-[58] flex flex-col justify-start sm:hidden">
+                <div
+                  className="fade-in absolute inset-0 bg-black/30 backdrop-blur-[1px]"
+                  onClick={close}
+                />
                 <div
                   ref={sheetRef}
                   role="dialog"
                   aria-modal="true"
-                  aria-label={mobileTitle ?? ariaLabel}
-                  className="slide-in-up relative flex max-h-[85dvh] w-full flex-col overflow-hidden rounded-t-2xl border-t border-[var(--line)] bg-[var(--bg-elevated)] pb-[env(safe-area-inset-bottom)] shadow-[var(--shadow-pop)]"
+                  aria-label={headerTitle}
+                  style={vvMaxHeight ? { maxHeight: `${vvMaxHeight}px` } : undefined}
+                  onTouchStart={(e) => {
+                    const t = e.touches[0];
+                    if (!t) return;
+                    touchStart.current = {
+                      x: t.clientX,
+                      y: t.clientY,
+                      inScroll: isInsideOverflowingScrollArea(e.target, sheetRef.current),
+                    };
+                  }}
+                  onTouchEnd={(e) => {
+                    const start = touchStart.current;
+                    touchStart.current = null;
+                    const t = e.changedTouches[0];
+                    if (!start || !t || start.inScroll) return;
+                    const dx = t.clientX - start.x;
+                    const dy = t.clientY - start.y;
+                    if (dy < -40 && Math.abs(dy) > Math.abs(dx) * 1.2) {
+                      close();
+                    }
+                  }}
+                  className="slide-in-down relative flex max-h-[85dvh] w-full flex-col overflow-hidden rounded-b-2xl border-b border-[var(--line)] bg-[var(--bg-elevated)] pt-[env(safe-area-inset-top)] pr-[env(safe-area-inset-right)] pl-[env(safe-area-inset-left)] shadow-[var(--shadow-pop)]"
                 >
-                  <div
-                    className="flex shrink-0 items-center justify-between px-4 pt-2.5 pb-1.5 select-none"
-                    onTouchStart={(e) => {
-                      touchStartY.current = e.touches[0]?.clientY ?? null;
-                    }}
-                    onTouchEnd={(e) => {
-                      const startY = touchStartY.current;
-                      touchStartY.current = null;
-                      const endY = e.changedTouches[0]?.clientY;
-                      if (startY !== null && endY !== undefined && endY - startY > 45) {
-                        close();
-                      }
-                    }}
-                  >
-                    {mobileTitle ? (
-                      <>
-                        <span className="text-[14px] font-semibold text-[var(--fg)]">
-                          {mobileTitle}
-                        </span>
-                        <button
-                          type="button"
-                          onClick={close}
-                          aria-label="关闭"
-                          className="-mr-1.5 inline-flex h-8 w-8 cursor-pointer items-center justify-center rounded-lg text-[var(--fg-faint)] active:bg-[var(--bg-subtle)]"
-                        >
-                          <X className="h-4 w-4" />
-                        </button>
-                      </>
-                    ) : (
-                      <span className="mx-auto h-1 w-9 rounded-full bg-[var(--line-strong)]" />
-                    )}
-                  </div>
-                  <div className="flex min-h-0 flex-1 flex-col overflow-y-auto">
+                  {headerTitle && (
+                    <div
+                      data-sheet-header=""
+                      className="flex shrink-0 items-center justify-between border-b border-[var(--line)] px-4 py-2.5 select-none"
+                    >
+                      <span className="text-[14px] font-semibold text-[var(--fg)]">
+                        {headerTitle}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={close}
+                        aria-label="关闭"
+                        className="-mr-1.5 inline-flex h-8 w-8 cursor-pointer items-center justify-center rounded-lg text-[var(--fg-faint)] hover:bg-[var(--bg-subtle)] hover:text-[var(--fg)] active:bg-[var(--bg-subtle)]"
+                      >
+                        <X className="h-4 w-4" />
+                      </button>
+                    </div>
+                  )}
+                  <div className="flex min-h-0 flex-1 flex-col overflow-y-auto overscroll-contain">
                     {children(close)}
+                  </div>
+                  <div
+                    data-sheet-handle=""
+                    onClick={close}
+                    className="flex shrink-0 cursor-pointer items-center justify-center pt-1.5 pb-2.5 select-none"
+                  >
+                    <span className="h-1 w-9 rounded-full bg-[var(--line-strong)]" />
                   </div>
                 </div>
               </div>,

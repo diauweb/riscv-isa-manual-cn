@@ -361,7 +361,18 @@ async function runE2E(root: string, log: Logger): Promise<void> {
     step("e2e: job:deploy", log);
     if (spawnInherit(["bun", cli, "job", "deploy"], root, env) !== 0) throw new Error("e2e job:deploy failed");
 
-    for (const required of ["index.html", "data/index.json", "data/anchors.json", "data/search.json"]) {
+    for (const required of [
+      "index.html",
+      "manifest.webmanifest",
+      "sw.js",
+      "apple-touch-icon.png",
+      "pwa-192x192.png",
+      "pwa-512x512.png",
+      "pwa-maskable-512x512.png",
+      "data/index.json",
+      "data/anchors.json",
+      "data/search.json",
+    ]) {
       if (!existsSync(join(tmp, "dist", required))) {
         throw new Error(`e2e: expected artifact missing: dist/${required}`);
       }

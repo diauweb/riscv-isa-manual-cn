@@ -1,0 +1,345 @@
+import { describe, expect, it } from "bun:test";
+import { existsSync, readFileSync, statSync } from "node:fs";
+import { join } from "node:path";
+import { DEMO_SITE_INDEX } from "../src/demoData";
+import { collectSnapshotOfflineUrls, extractPackAssetUrls } from "../src/lib/pwa";
+import { siteDataVersion } from "../src/utils/dataClient";
+import { buildServiceWorkerScript, shouldPrecacheBundleFile } from "../vite.config";
+
+class MockCache {
+  readonly store = new Map<string, Response>();
+
+  private keyOf(req: RequestInfo | URL): string {
+    if (typeof req === "string") return req;
+    if (req instanceof URL) return req.href;
+    return req.url;
+  }
+
+  async match(
+    req: RequestInfo | URL,
+    options?: { ignoreSearch?: boolean },
+  ): Promise<Response | undefined> {
+    const target = this.keyOf(req);
+    if (!options?.ignoreSearch) {
+      const hit = this.store.get(target);
+      return hit ? hit.clone() : undefined;
+    }
+    const targetPlain = target.split("?")[0];
+    for (const [k, v] of this.store) {
+      if (k.split("?")[0] === targetPlain) return v.clone();
+    }
+    return undefined;
+  }
+
+  async put(req: RequestInfo | URL, res: Response): Promise<void> {
+    this.store.set(this.keyOf(req), res.clone());
+  }
+
+  async delete(req: RequestInfo | URL): Promise<boolean> {
+    return this.store.delete(this.keyOf(req));
+  }
+
+  async keys(): Promise<Request[]> {
+    return [...this.store.keys()].map((url) => new Request(url));
+  }
+}
+
+class MockCacheStorage {
+  readonly buckets = new Map<string, MockCache>();
+
+  async open(name: string): Promise<MockCache> {
+    let bucket = this.buckets.get(name);
+    if (!bucket) {
+      bucket = new MockCache();
+      this.buckets.set(name, bucket);
+    }
+    return bucket;
+  }
+
+  async keys(): Promise<string[]> {
+    return [...this.buckets.keys()];
+  }
+
+  async delete(name: string): Promise<boolean> {
+    return this.buckets.delete(name);
+  }
+}
+
+function createSwHarness(options: {
+  version: string;
+  precacheUrls: string[];
+  dataBaseUrl?: string;
+  scope?: string;
+  fetchImpl: (req: Request) => Promise<Response>;
+}) {
+  const caches = new MockCacheStorage();
+  const listeners = new Map<string, Array<(event: unknown) => void>>();
+  let skipWaitingCalls = 0;
+  let claimCalls = 0;
+
+  const selfObj = {
+    registration: {
+      scope: options.scope ?? "https://example.com/manual/",
+    },
+    skipWaiting: async () => {
+      skipWaitingCalls += 1;
+    },
+    clients: {
+      claim: async () => {
+        claimCalls += 1;
+      },
+    },
+    addEventListener: (type: string, fn: (event: unknown) => void) => {
+      const list = listeners.get(type) ?? [];
+      list.push(fn);
+      listeners.set(type, list);
+    },
+  };
+
+  const script = buildServiceWorkerScript({
+    version: options.version,
+    precacheUrls: options.precacheUrls,
+    dataBaseUrl: options.dataBaseUrl ?? "./data",
+  });
+
+  const runner = new Function("self", "caches", "fetch", "URL", "Request", "Response", script);
+  runner(
+    selfObj,
+    caches,
+    (input: RequestInfo | URL, init?: RequestInit) => {
+      const req = input instanceof Request && !init ? input : new Request(input, init);
+      return options.fetchImpl(req);
+    },
+    URL,
+    Request,
+    Response,
+  );
+
+  const dispatchLifecycle = async (type: "install" | "activate") => {
+    const tasks: Promise<unknown>[] = [];
+    for (const fn of listeners.get(type) ?? []) {
+      fn({
+        waitUntil: (p: Promise<unknown>) => tasks.push(p),
+      });
+    }
+    await Promise.all(tasks);
+  };
+
+  const dispatchFetch = async (
+    url: string,
+    opts?: { method?: string; mode?: "navigate" | "cors" | "same-origin" },
+  ): Promise<Response | null> => {
+    const req = new Request(url, { method: opts?.method ?? "GET" });
+    if (opts?.mode) {
+      Object.defineProperty(req, "mode", { value: opts.mode });
+    }
+    let responded: Promise<Response> | null = null;
+    for (const fn of listeners.get("fetch") ?? []) {
+      fn({
+        request: req,
+        respondWith: (p: Promise<Response>) => {
+          responded = p;
+        },
+      });
+    }
+    return responded ? await responded : null;
+  };
+
+  return {
+    caches,
+    get skipWaitingCalls() {
+      return skipWaitingCalls;
+    },
+    get claimCalls() {
+      return claimCalls;
+    },
+    dispatchLifecycle,
+    dispatchFetch,
+  };
+}
+
+describe("PWA manifest, icons, and bundle precache filtering", () => {
+  it("ships valid manifest.webmanifest, index.html links, and non-empty PNG icons", () => {
+    const viewerDir = join(import.meta.dir, "..");
+    const publicDir = join(viewerDir, "public");
+    const html = readFileSync(join(viewerDir, "index.html"), "utf8");
+    expect(html).toContain('rel="manifest" href="./manifest.webmanifest"');
+    expect(html).toContain('rel="apple-touch-icon" sizes="180x180" href="./apple-touch-icon.png"');
+
+    const manifestPath = join(publicDir, "manifest.webmanifest");
+    expect(existsSync(manifestPath)).toBe(true);
+    const manifest = JSON.parse(readFileSync(manifestPath, "utf8")) as {
+      name: string;
+      short_name: string;
+      display: string;
+      start_url: string;
+      scope: string;
+      icons: Array<{ src: string; sizes: string; type: string; purpose?: string }>;
+    };
+
+    expect(manifest.display).toBe("standalone");
+    expect(manifest.start_url).toBe("./");
+    expect(manifest.scope).toBe("./");
+    expect(manifest.icons.some((i) => i.sizes === "192x192" && i.purpose === "any")).toBe(true);
+    expect(manifest.icons.some((i) => i.sizes === "512x512" && i.purpose === "any")).toBe(true);
+    expect(manifest.icons.some((i) => i.sizes === "512x512" && i.purpose === "maskable")).toBe(true);
+
+    for (const file of [
+      "apple-touch-icon.png",
+      "pwa-192x192.png",
+      "pwa-512x512.png",
+      "pwa-maskable-512x512.png",
+      "favicon.svg",
+    ]) {
+      const p = join(publicDir, file);
+      expect(existsSync(p)).toBe(true);
+      expect(statSync(p).size).toBeGreaterThan(200);
+    }
+  });
+
+  it("precaches app shell bundles and .woff2 fonts while excluding data/ and legacy font formats", () => {
+    expect(shouldPrecacheBundleFile("assets/index-abc123.js")).toBe(true);
+    expect(shouldPrecacheBundleFile("assets/index-def456.css")).toBe(true);
+    expect(shouldPrecacheBundleFile("assets/KaTeX_Main-Regular-xyz.woff2")).toBe(true);
+    expect(shouldPrecacheBundleFile("assets/KaTeX_Main-Regular-xyz.ttf")).toBe(false);
+    expect(shouldPrecacheBundleFile("assets/KaTeX_Main-Regular-xyz.woff")).toBe(false);
+    expect(shouldPrecacheBundleFile("assets/index-abc123.js.map")).toBe(false);
+    expect(shouldPrecacheBundleFile("data/index.json")).toBe(false);
+    expect(shouldPrecacheBundleFile("data/packs/deadbeef.json")).toBe(false);
+    expect(shouldPrecacheBundleFile("sw.js")).toBe(false);
+  });
+
+  it("collects snapshot offline URLs and extracts referenced asset paths from chapter packs", () => {
+    const snap = DEMO_SITE_INDEX.snapshots[DEMO_SITE_INDEX.snapshots.length - 1]!;
+    const urls = collectSnapshotOfflineUrls(
+      DEMO_SITE_INDEX,
+      snap,
+      DEMO_SITE_INDEX.default_volumes,
+      "./data",
+    );
+    const ver = encodeURIComponent(siteDataVersion(DEMO_SITE_INDEX));
+    expect(urls).toContain(`./data/anchors.json?v=${ver}`);
+    expect(urls).toContain(`./data/search.json?v=${ver}`);
+    expect(urls.some((u) => u.startsWith("./data/chapters/"))).toBe(true);
+    expect(urls.some((u) => u.startsWith("./data/packs/"))).toBe(true);
+
+    const assets = extractPackAssetUrls(
+      '{"en_html":"<img src=\\"./data/assets/fig-a1b2.svg\\"><img src=\\"./data/assets/fig-a1b2.svg\\"><img src=\\"./data/assets/diag_2.png\\">"}',
+      "./data",
+    );
+    expect(assets).toEqual(["./data/assets/fig-a1b2.svg", "./data/assets/diag_2.png"]);
+  });
+});
+
+describe("Service Worker offline & deployment cache semantics", () => {
+  it("precaches shell, serves offline navigation & index.json fallback, caches immutable packs, and prunes superseded ?v= search indices", async () => {
+    let online = true;
+    let indexPayload = { rev: 1 };
+    const networkHits: string[] = [];
+
+    const sw = createSwHarness({
+      version: "build001",
+      precacheUrls: ["./", "./manifest.webmanifest", "./assets/app-1.js"],
+      scope: "https://example.com/manual/",
+      fetchImpl: async (req) => {
+        networkHits.push(req.url);
+        if (!online) throw new TypeError("Failed to fetch (offline)");
+
+        if (req.url === "https://example.com/manual/") {
+          return new Response("<!doctype html><title>App</title>", {
+            status: 200,
+            headers: { "Content-Type": "text/html" },
+          });
+        }
+        if (req.url === "https://example.com/manual/manifest.webmanifest") {
+          return new Response("{}", {
+            status: 200,
+            headers: { "Content-Type": "application/manifest+json" },
+          });
+        }
+        if (req.url === "https://example.com/manual/assets/app-1.js") {
+          return new Response("console.log(1)", {
+            status: 200,
+            headers: { "Content-Type": "application/javascript" },
+          });
+        }
+        if (req.url.startsWith("https://example.com/manual/data/index.json")) {
+          return new Response(JSON.stringify(indexPayload), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        if (req.url === "https://example.com/manual/data/packs/aa11.json") {
+          return new Response('{"pack_hash":"aa11"}', {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        if (req.url.startsWith("https://example.com/manual/data/search.json?v=")) {
+          const v = new URL(req.url).searchParams.get("v");
+          return new Response(JSON.stringify([{ v }]), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        return new Response("Not found", { status: 404 });
+      },
+    });
+
+    // Seed an older shell cache to verify activate cleanup
+    await (await sw.caches.open("riscv-cn-shell-old000")).put(
+      "https://example.com/manual/old.js",
+      new Response("old"),
+    );
+
+    await sw.dispatchLifecycle("install");
+    expect(sw.skipWaitingCalls).toBe(1);
+
+    await sw.dispatchLifecycle("activate");
+    expect(sw.claimCalls).toBe(1);
+    expect(await sw.caches.keys()).toEqual(["riscv-cn-shell-build001"]);
+
+    networkHits.length = 0;
+
+    // 1. Precached JS asset is served from SHELL_CACHE with zero network calls
+    const jsRes = await sw.dispatchFetch("https://example.com/manual/assets/app-1.js");
+    expect(await jsRes?.text()).toBe("console.log(1)");
+    expect(networkHits).toHaveLength(0);
+
+    // 2. index.json is network-first when online (including ?_= cache-busting)
+    const idxRes1 = await sw.dispatchFetch("https://example.com/manual/data/index.json");
+    expect(await idxRes1?.json()).toEqual({ rev: 1 });
+    indexPayload = { rev: 2 };
+    const idxRes2 = await sw.dispatchFetch("https://example.com/manual/data/index.json?_=999");
+    expect(await idxRes2?.json()).toEqual({ rev: 2 });
+
+    // 3. Content-addressed pack is fetched once and then served cache-first
+    const pack1 = await sw.dispatchFetch("https://example.com/manual/data/packs/aa11.json");
+    expect(await pack1?.json()).toEqual({ pack_hash: "aa11" });
+    const hitsBeforeSecondPack = networkHits.length;
+    const pack2 = await sw.dispatchFetch("https://example.com/manual/data/packs/aa11.json");
+    expect(await pack2?.json()).toEqual({ pack_hash: "aa11" });
+    expect(networkHits.length).toBe(hitsBeforeSecondPack);
+
+    // 4. Versioned search.json prunes superseded versions
+    await sw.dispatchFetch("https://example.com/manual/data/search.json?v=v1");
+    await sw.dispatchFetch("https://example.com/manual/data/search.json?v=v2");
+    const dataCache = await sw.caches.open("riscv-cn-data-v1");
+    expect(await dataCache.match("https://example.com/manual/data/search.json?v=v1")).toBeUndefined();
+    expect(await dataCache.match("https://example.com/manual/data/search.json?v=v2")).toBeDefined();
+
+    // 5. Go completely offline: navigation, index.json, pack, and search.json all succeed!
+    online = false;
+    const navOffline = await sw.dispatchFetch("https://example.com/manual/", { mode: "navigate" });
+    expect(await navOffline?.text()).toContain("<title>App</title>");
+
+    const idxOffline = await sw.dispatchFetch("https://example.com/manual/data/index.json");
+    expect(await idxOffline?.json()).toEqual({ rev: 2 });
+
+    const packOffline = await sw.dispatchFetch("https://example.com/manual/data/packs/aa11.json");
+    expect(await packOffline?.json()).toEqual({ pack_hash: "aa11" });
+
+    const searchOffline = await sw.dispatchFetch("https://example.com/manual/data/search.json?v=v2");
+    expect(await searchOffline?.json()).toEqual([{ v: "v2" }]);
+  });
+});

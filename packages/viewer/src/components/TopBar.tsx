@@ -2,15 +2,19 @@ import React, { useEffect, useRef } from "react";
 import {
   ArrowRight,
   ArrowUp,
+  Check,
   ChevronDown,
+  Download,
   GitCompareArrows,
   List,
   Menu,
   Search,
+  Smartphone,
   Type,
   X,
 } from "lucide-react";
 import type { SiteIndex, SiteSnapshot, SiteVolume, VolumeId } from "../types";
+import { useOfflineSnapshot, usePwaInstall } from "../lib/pwa";
 import type { ReaderSettings } from "../lib/settings";
 import { shortVolumeLabel } from "../lib/snapshots";
 import { useScrollProgress } from "../lib/scroll";
@@ -54,55 +58,118 @@ interface TopBarProps {
 const SettingsPanel: React.FC<{
   settings: ReaderSettings;
   update: TopBarProps["onUpdateSettings"];
-}> = ({ settings, update }) => (
-  <div className="w-full space-y-2.5 px-4 pt-2 pb-4 sm:w-[18.5rem] sm:p-3.5">
-    <Segmented
-      value={settings.lang}
-      onChange={(v) => update("lang", v)}
-      options={[
-        { value: "zh", label: "中文" },
-        { value: "parallel", label: "对照" },
-        { value: "interleave", label: "逐段" },
-        { value: "en", label: "English" },
-      ]}
-    />
-    <Segmented
-      value={settings.fontSize}
-      onChange={(v) => update("fontSize", v)}
-      options={[
-        { value: "sm", label: <span className="text-xs">小</span> },
-        { value: "md", label: <span className="text-sm">中</span> },
-        { value: "lg", label: <span className="text-base">大</span> },
-      ]}
-    />
-    <Segmented
-      value={settings.theme}
-      onChange={(v) => update("theme", v)}
-      options={[
-        { value: "system", label: "跟随系统" },
-        { value: "light", label: "浅色" },
-        { value: "dark", label: "深色" },
-      ]}
-    />
-    <div className="border-t border-[var(--line)] pt-1.5">
-      <Switch
-        checked={settings.showStatus}
-        onChange={(v) => update("showStatus", v)}
-        label="标记未审校译文"
+  index: SiteIndex;
+  snapshot: SiteSnapshot;
+  volumes: SiteVolume[];
+  demoMode: boolean;
+}> = ({ settings, update, index, snapshot, volumes, demoMode }) => {
+  const { canInstall, promptInstall } = usePwaInstall();
+  const offline = useOfflineSnapshot(index, snapshot, volumes, demoMode);
+  const showPwaFooter = canInstall || offline.supported;
+
+  return (
+    <div className="w-full space-y-2.5 px-4 pt-3 pb-1.5 sm:w-[18.5rem] sm:p-3.5">
+      <Segmented
+        value={settings.lang}
+        onChange={(v) => update("lang", v)}
+        options={[
+          { value: "zh", label: "中文" },
+          { value: "parallel", label: "对照" },
+          { value: "interleave", label: "逐段" },
+          { value: "en", label: "English" },
+        ]}
       />
-      <Switch
-        checked={settings.tapToReveal}
-        onChange={(v) => update("tapToReveal", v)}
-        label="点击段落展开对照"
+      <Segmented
+        value={settings.fontSize}
+        onChange={(v) => update("fontSize", v)}
+        options={[
+          { value: "sm", label: <span className="text-xs">小</span> },
+          { value: "md", label: <span className="text-sm">中</span> },
+          { value: "lg", label: <span className="text-base">大</span> },
+        ]}
       />
-      <Switch
-        checked={settings.showAnchors}
-        onChange={(v) => update("showAnchors", v)}
-        label="显示规范锚点"
+      <Segmented
+        value={settings.theme}
+        onChange={(v) => update("theme", v)}
+        options={[
+          { value: "system", label: "跟随系统" },
+          { value: "light", label: "浅色" },
+          { value: "dark", label: "深色" },
+        ]}
       />
+      <div className="border-t border-[var(--line)] pt-1.5">
+        <Switch
+          checked={settings.showStatus}
+          onChange={(v) => update("showStatus", v)}
+          label="标记未审校译文"
+        />
+        <Switch
+          checked={settings.tapToReveal}
+          onChange={(v) => update("tapToReveal", v)}
+          label="点击段落展开对照"
+        />
+        <Switch
+          checked={settings.showAnchors}
+          onChange={(v) => update("showAnchors", v)}
+          label="显示规范锚点"
+        />
+      </div>
+      {showPwaFooter && (
+        <div className="space-y-1.5 border-t border-[var(--line)] pt-2">
+          {offline.supported && (
+            <button
+              type="button"
+              disabled={offline.status === "checking" || offline.status === "caching" || offline.status === "cached"}
+              onClick={() => void offline.download()}
+              className={cx(
+                "flex min-h-8.5 w-full items-center justify-center gap-2 rounded-lg border px-3 py-1.5 text-[13px] transition-colors sm:min-h-8 sm:text-[12.5px]",
+                offline.status === "cached"
+                  ? "border-[var(--line)] bg-[var(--bg-subtle)] text-[var(--fg-muted)]"
+                  : offline.status === "caching" || offline.status === "checking"
+                    ? "border-[var(--line)] text-[var(--fg-faint)]"
+                    : "cursor-pointer border-[var(--line)] text-[var(--fg)] hover:border-[var(--line-strong)] hover:bg-[var(--bg-subtle)] active:bg-[var(--bg-subtle)]",
+              )}
+            >
+              {offline.status === "cached" ? (
+                <>
+                  <Check className="h-3.5 w-3.5 shrink-0 text-[var(--add-line)]" />
+                  <span>当前版本已可离线阅读</span>
+                </>
+              ) : offline.status === "caching" ? (
+                <>
+                  <span className="h-3.5 w-3.5 shrink-0 animate-spin rounded-full border-2 border-[var(--line-strong)] border-t-[var(--accent)]" />
+                  <span className="tabular-nums">
+                    正在缓存离线数据 ({offline.progress.done}/{offline.progress.total})…
+                  </span>
+                </>
+              ) : offline.status === "error" ? (
+                <>
+                  <Download className="h-3.5 w-3.5 shrink-0 text-[var(--del-line)]" />
+                  <span>缓存未完成，点击重试</span>
+                </>
+              ) : (
+                <>
+                  <Download className="h-3.5 w-3.5 shrink-0 text-[var(--fg-muted)]" />
+                  <span>离线缓存当前版本</span>
+                </>
+              )}
+            </button>
+          )}
+          {canInstall && (
+            <button
+              type="button"
+              onClick={() => void promptInstall()}
+              className="flex min-h-8.5 w-full cursor-pointer items-center justify-center gap-2 rounded-lg bg-[var(--accent-soft)] px-3 py-1.5 text-[13px] font-medium text-[var(--accent-fg)] transition-opacity hover:opacity-90 active:opacity-80 sm:min-h-8 sm:text-[12.5px]"
+            >
+              <Smartphone className="h-3.5 w-3.5 shrink-0" />
+              <span>安装到桌面 / 主屏幕</span>
+            </button>
+          )}
+        </div>
+      )}
     </div>
-  </div>
-);
+  );
+};
 
 const MobileSectionList: React.FC<{
   sections: TocSection[];
@@ -118,7 +185,7 @@ const MobileSectionList: React.FC<{
   }, []);
 
   return (
-    <div className="flex max-h-[min(28rem,calc(100dvh-8rem))] flex-col">
+    <div className="flex max-h-[min(28rem,calc(100dvh-9rem))] min-h-0 flex-1 flex-col">
       <ul
         ref={listRef}
         className="scroll-quiet min-h-0 flex-1 overflow-y-auto overscroll-contain p-2"
@@ -150,7 +217,7 @@ const MobileSectionList: React.FC<{
           );
         })}
       </ul>
-      <div className="border-t border-[var(--line)] px-3 py-2">
+      <div className="border-t border-[var(--line)] px-3 py-1.5">
         <button
           type="button"
           onClick={() => {
@@ -194,7 +261,7 @@ export const TopBar: React.FC<TopBarProps> = ({
   return (
     <header
       id="site-header"
-      className="sticky top-0 z-40 border-b border-[var(--line)] bg-[color-mix(in_srgb,var(--bg)_88%,transparent)] backdrop-blur-md"
+      className="sticky top-0 z-40 border-b border-[var(--line)] bg-[color-mix(in_srgb,var(--bg)_88%,transparent)] pt-[env(safe-area-inset-top)] backdrop-blur-md"
     >
       <div className="flex h-[var(--header-h)] items-center gap-1.5 pl-[max(0.625rem,env(safe-area-inset-left))] pr-[max(0.625rem,env(safe-area-inset-right))] sm:gap-2 sm:pl-[max(1rem,env(safe-area-inset-left))] sm:pr-[max(1rem,env(safe-area-inset-right))]">
         <IconButton className="lg:hidden" onClick={onOpenMobileNav} aria-label="打开目录">
@@ -272,6 +339,7 @@ export const TopBar: React.FC<TopBarProps> = ({
         <Popover
           align="right"
           ariaLabel="阅读设置"
+          mobileTitle="阅读设置"
           panelClassName="w-full sm:w-[18.5rem]"
           trigger={({ open, toggle }) => (
             <IconButton onClick={toggle} active={open} title="阅读设置" aria-label="阅读设置">
@@ -279,7 +347,16 @@ export const TopBar: React.FC<TopBarProps> = ({
             </IconButton>
           )}
         >
-          {() => <SettingsPanel settings={settings} update={onUpdateSettings} />}
+          {() => (
+            <SettingsPanel
+              settings={settings}
+              update={onUpdateSettings}
+              index={index}
+              snapshot={snapshot}
+              volumes={volumes}
+              demoMode={demoMode}
+            />
+          )}
         </Popover>
       </div>
 
@@ -293,6 +370,7 @@ export const TopBar: React.FC<TopBarProps> = ({
           <Popover
             align="left"
             ariaLabel="目录"
+            mobileTitle="本章目录"
             className="min-w-0 flex-1"
             panelClassName="w-[22rem]"
             trigger={({ open, toggle }) => (
@@ -317,7 +395,12 @@ export const TopBar: React.FC<TopBarProps> = ({
                     "目录"
                   )}
                 </span>
-                <ChevronDown className="h-3.5 w-3.5 shrink-0 text-[var(--fg-faint)]" />
+                <ChevronDown
+                  className={cx(
+                    "h-3.5 w-3.5 shrink-0 text-[var(--fg-faint)] transition-transform",
+                    open && "rotate-180",
+                  )}
+                />
               </button>
             )}
           >
