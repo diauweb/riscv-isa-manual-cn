@@ -1,6 +1,8 @@
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, isAbsolute, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { parseEnv } from "node:util";
+import { z } from "zod";
 import {
   DEFAULT_AI_CONCURRENCY,
   DEFAULT_AI_MAX_INPUT_TOKENS,
@@ -9,6 +11,13 @@ import {
   type ReasoningEffort,
 } from "./env-keys.ts";
 import { defaultJobs } from "./parallel/index.ts";
+
+export const reasoningEffortSchema = z.enum(REASONING_EFFORT_VALUES);
+export const positiveNumberSchema = z.number().finite().positive();
+export const positiveIntSchema = z.number().int().positive();
+const booleanStringSchema = z
+  .enum(["true", "1", "yes", "false", "0", "no"])
+  .transform((v) => v === "true" || v === "1" || v === "yes");
 
 /**
  * Monorepo root. Uses `import.meta.url` (not Bun's `import.meta.dir`) so this module
@@ -145,102 +154,16 @@ export function isRemoteGitOrHttpUrl(value: string): boolean {
   return /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(value) || value.startsWith("git@");
 }
 
-function unescapeDoubleQuoted(raw: string): string {
-  let out = "";
-  for (let i = 0; i < raw.length; i++) {
-    const ch = raw[i];
-    if (ch === "\\" && i + 1 < raw.length) {
-      const next = raw[i + 1];
-      switch (next) {
-        case "n":
-          out += "\n";
-          i++;
-          continue;
-        case "r":
-          out += "\r";
-          i++;
-          continue;
-        case "t":
-          out += "\t";
-          i++;
-          continue;
-        case "\\":
-          out += "\\";
-          i++;
-          continue;
-        case '"':
-          out += '"';
-          i++;
-          continue;
-      }
-    }
-    out += ch;
-  }
-  return out;
-}
-
-function parseDotEnvValue(rawValue: string): string {
-  const trimmedStart = rawValue.trimStart();
-  if (trimmedStart.startsWith('"')) {
-    let endIdx = -1;
-    let escaped = false;
-    for (let i = 1; i < trimmedStart.length; i++) {
-      const ch = trimmedStart[i];
-      if (escaped) {
-        escaped = false;
-        continue;
-      }
-      if (ch === "\\") {
-        escaped = true;
-        continue;
-      }
-      if (ch === '"') {
-        endIdx = i;
-        break;
-      }
-    }
-    const inner = endIdx >= 0 ? trimmedStart.slice(1, endIdx) : trimmedStart.slice(1);
-    return unescapeDoubleQuoted(inner);
-  }
-
-  if (trimmedStart.startsWith("'")) {
-    const endIdx = trimmedStart.indexOf("'", 1);
-    return endIdx >= 0 ? trimmedStart.slice(1, endIdx) : trimmedStart.slice(1);
-  }
-
-  // Unquoted value: strip inline comment (` #...`) and trim outer whitespace
-  const inlineCommentMatch = trimmedStart.match(/\s+#/);
-  const clean =
-    inlineCommentMatch && inlineCommentMatch.index !== undefined
-      ? trimmedStart.slice(0, inlineCommentMatch.index)
-      : trimmedStart;
-  return clean.trim();
-}
-
 /**
- * Parses a `.env` file payload cleanly without spawning subshells.
- * Supports blank lines, `#` comments, `export KEY=...`, single quotes,
- * double quotes with escapes, and inline comments on unquoted values.
+ * Parses a `.env` file payload using Node/Bun built-in `node:util` `parseEnv`.
  */
 export function parseDotEnv(content: string): Record<string, string> {
-  const normalized = content.replace(/^\uFEFF/, "");
+  const parsed = parseEnv(content.replace(/^\uFEFF/, ""));
   const out: Record<string, string> = {};
-  for (const rawLine of normalized.split(/\r?\n/)) {
-    const line = rawLine.trimStart();
-    if (!line || line.startsWith("#")) continue;
-
-    const withoutExport = line.startsWith("export ") || line.startsWith("export\t")
-      ? line.slice(6).trimStart()
-      : line;
-
-    const eqIdx = withoutExport.indexOf("=");
-    if (eqIdx <= 0) continue;
-
-    const key = withoutExport.slice(0, eqIdx).trim();
-    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) continue;
-
-    const rawValue = withoutExport.slice(eqIdx + 1);
-    out[key] = parseDotEnvValue(rawValue);
+  for (const [key, value] of Object.entries(parsed)) {
+    if (value !== undefined) {
+      out[key] = value;
+    }
   }
   return out;
 }
@@ -333,32 +256,54 @@ export function loadDotEnvFiles(options: LoadDotEnvOptions = {}): LoadedDotEnvRe
   };
 }
 
-function parseOptionalPositiveNumber(raw: string | undefined, name: string): number | undefined {
-  const val = nonEmpty(raw);
-  if (!val) return undefined;
-  const num = Number(val);
-  if (!Number.isFinite(num) || num <= 0) {
+export function parseOptionalPositiveNumber(
+  raw: string | number | undefined,
+  name: string,
+): number | undefined {
+  if (raw === undefined) return undefined;
+  const num =
+    typeof raw === "number"
+      ? raw
+      : (() => {
+          const val = nonEmpty(raw);
+          return val ? Number(val) : undefined;
+        })();
+  if (num === undefined) return undefined;
+  const parsed = positiveNumberSchema.safeParse(num);
+  if (!parsed.success) {
     throw new Error(`Invalid ${name} value: "${raw}". Expected a positive number.`);
   }
-  return num;
+  return parsed.data;
 }
 
-function parseOptionalPositiveInt(raw: string | undefined, name: string): number | undefined {
-  const val = nonEmpty(raw);
-  if (!val) return undefined;
-  const num = Number(val);
-  if (!Number.isInteger(num) || num <= 0) {
+export function parseOptionalPositiveInt(
+  raw: string | number | undefined,
+  name: string,
+): number | undefined {
+  if (raw === undefined) return undefined;
+  const num =
+    typeof raw === "number"
+      ? raw
+      : (() => {
+          const val = nonEmpty(raw);
+          return val ? Number(val) : undefined;
+        })();
+  if (num === undefined) return undefined;
+  const parsed = positiveIntSchema.safeParse(num);
+  if (!parsed.success) {
     throw new Error(`Invalid ${name} value: "${raw}". Expected a positive integer.`);
   }
-  return num;
+  return parsed.data;
 }
 
 function parseOptionalBoolean(raw: string | undefined, defaultValue: boolean, name: string): boolean {
   const val = nonEmpty(raw)?.toLowerCase();
   if (!val) return defaultValue;
-  if (val === "true" || val === "1" || val === "yes") return true;
-  if (val === "false" || val === "0" || val === "no") return false;
-  throw new Error(`Invalid ${name} value: "${raw}". Expected true or false.`);
+  const parsed = booleanStringSchema.safeParse(val);
+  if (!parsed.success) {
+    throw new Error(`Invalid ${name} value: "${raw}". Expected true or false.`);
+  }
+  return parsed.data;
 }
 
 export function parseOptionalReasoningEffort(
@@ -367,12 +312,13 @@ export function parseOptionalReasoningEffort(
 ): ReasoningEffort | undefined {
   const val = nonEmpty(raw)?.toLowerCase();
   if (!val) return undefined;
-  if ((REASONING_EFFORT_VALUES as readonly string[]).includes(val)) {
-    return val as ReasoningEffort;
+  const parsed = reasoningEffortSchema.safeParse(val);
+  if (!parsed.success) {
+    throw new Error(
+      `Invalid ${name} value: "${raw}". Expected one of: ${REASONING_EFFORT_VALUES.join(", ")}.`,
+    );
   }
-  throw new Error(
-    `Invalid ${name} value: "${raw}". Expected one of: ${REASONING_EFFORT_VALUES.join(", ")}.`,
-  );
+  return parsed.data;
 }
 
 function resolvePathValue(
@@ -501,52 +447,30 @@ export function resolveAppConfig(
     aiReasoningEffort = parseOptionalReasoningEffort(env.AI_REASONING_EFFORT, "AI_REASONING_EFFORT");
   }
 
-  if (
-    cliOverrides.llmConcurrency !== undefined &&
-    (!Number.isInteger(cliOverrides.llmConcurrency) || cliOverrides.llmConcurrency <= 0)
-  ) {
-    throw new Error(`Invalid --llm-concurrency value: ${cliOverrides.llmConcurrency}`);
-  }
   const aiConcurrency =
-    cliOverrides.llmConcurrency ??
+    parseOptionalPositiveInt(cliOverrides.llmConcurrency, "--llm-concurrency") ??
     parseOptionalPositiveInt(env.AI_CONCURRENCY, "AI_CONCURRENCY") ??
     DEFAULT_AI_CONCURRENCY;
 
-  if (
-    cliOverrides.maxInputTokens !== undefined &&
-    (!Number.isInteger(cliOverrides.maxInputTokens) || cliOverrides.maxInputTokens <= 0)
-  ) {
-    throw new Error(`Invalid --max-input-tokens value: ${cliOverrides.maxInputTokens}`);
-  }
   const aiMaxInputTokens =
-    cliOverrides.maxInputTokens ??
+    parseOptionalPositiveInt(cliOverrides.maxInputTokens, "--max-input-tokens") ??
     parseOptionalPositiveInt(env.AI_MAX_INPUT_TOKENS, "AI_MAX_INPUT_TOKENS") ??
     DEFAULT_AI_MAX_INPUT_TOKENS;
 
-  if (
-    cliOverrides.maxOutputTokens !== undefined &&
-    (!Number.isInteger(cliOverrides.maxOutputTokens) || cliOverrides.maxOutputTokens <= 0)
-  ) {
-    throw new Error(`Invalid --max-output-tokens value: ${cliOverrides.maxOutputTokens}`);
-  }
   const aiMaxOutputTokens =
-    cliOverrides.maxOutputTokens ??
+    parseOptionalPositiveInt(cliOverrides.maxOutputTokens, "--max-output-tokens") ??
     parseOptionalPositiveInt(env.AI_MAX_OUTPUT_TOKENS, "AI_MAX_OUTPUT_TOKENS") ??
     DEFAULT_AI_MAX_OUTPUT_TOKENS;
 
   const baselineDate = nonEmpty(cliOverrides.baselineDate) ?? nonEmpty(env.BASELINE_DATE);
 
-  if (cliOverrides.maxMinutes !== undefined && (!Number.isFinite(cliOverrides.maxMinutes) || cliOverrides.maxMinutes <= 0)) {
-    throw new Error(`Invalid --max-minutes value: ${cliOverrides.maxMinutes}`);
-  }
   const syncMaxMinutes =
-    cliOverrides.maxMinutes ?? parseOptionalPositiveNumber(env.SYNC_MAX_MINUTES, "SYNC_MAX_MINUTES");
+    parseOptionalPositiveNumber(cliOverrides.maxMinutes, "--max-minutes") ??
+    parseOptionalPositiveNumber(env.SYNC_MAX_MINUTES, "SYNC_MAX_MINUTES");
 
-  if (cliOverrides.maxBatches !== undefined && (!Number.isInteger(cliOverrides.maxBatches) || cliOverrides.maxBatches <= 0)) {
-    throw new Error(`Invalid --max-batches value: ${cliOverrides.maxBatches}`);
-  }
   const syncMaxBatches =
-    cliOverrides.maxBatches ?? parseOptionalPositiveInt(env.SYNC_MAX_BATCHES, "SYNC_MAX_BATCHES");
+    parseOptionalPositiveInt(cliOverrides.maxBatches, "--max-batches") ??
+    parseOptionalPositiveInt(env.SYNC_MAX_BATCHES, "SYNC_MAX_BATCHES");
 
   const syncCommit =
     cliOverrides.commitChanges !== undefined
@@ -558,11 +482,8 @@ export function resolveAppConfig(
       ? cliOverrides.failFast
       : parseOptionalBoolean(env.SYNC_FAIL_FAST, isCiEnv(env), "SYNC_FAIL_FAST");
 
-  if (cliOverrides.jobs !== undefined && (!Number.isInteger(cliOverrides.jobs) || cliOverrides.jobs <= 0)) {
-    throw new Error(`Invalid --jobs value: ${cliOverrides.jobs}`);
-  }
   const jobs =
-    cliOverrides.jobs ??
+    parseOptionalPositiveInt(cliOverrides.jobs, "--jobs") ??
     parseOptionalPositiveInt(env.JOBS, "JOBS") ??
     defaultJobs();
 

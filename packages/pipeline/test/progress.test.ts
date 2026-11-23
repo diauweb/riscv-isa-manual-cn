@@ -229,7 +229,14 @@ describe("createTranslateProgress", () => {
 
     // Initial frame shows 1 + 3 lines with all workers idle
     expect(chunks).toHaveLength(1);
-    const initialLines = chunks[0]!.split("\n");
+    const stripFrame = (chunk: string): string[] =>
+      chunk
+        .replace(/^\x1b\[\?2026h/, "")
+        .replace(/\x1b\[\?2026l$/, "")
+        .replace(/^(?:\x1b\[2K|\x1b\[\d+A|\x1b\[G)+/, "")
+        .replace(/\n$/, "")
+        .split("\n");
+    const initialLines = stripFrame(chunks[0]!);
     expect(initialLines).toHaveLength(4);
     expect(initialLines[0]).toMatch(
       /Translating \[░{20}\] 0\/10 \(0%\) \| 0 actives \| 0 \/ 4 Pages \| [\d.]+s/,
@@ -281,7 +288,7 @@ describe("createTranslateProgress", () => {
     bar.update(10, { donePages: 4, totalPages: 4 });
     bar.clearWorker(0);
     bar.done({ detail: "↑ 2.1k ↓ 1.2k tokens" });
-    expect(chunks[chunks.length - 2]).toContain("\x1b[3A\r\x1b[0J");
+    expect(chunks[chunks.length - 2]).toContain("\x1b[2K\x1b[1A");
     expect(chunks[chunks.length - 1]).toMatch(/^Translating \(10\/10, ↑ 2\.1k ↓ 1\.2k tokens, .+\)\n$/);
 
     // Column width truncation keeps every rendered line within maxCols so terminals never soft-wrap
@@ -307,12 +314,13 @@ describe("createTranslateProgress", () => {
       },
     });
     const narrowFrame = narrowChunks[narrowChunks.length - 1]!;
-    // Strip leading cursor control & trailing \x1b[K before measuring visual width per line
+    // Strip log-update ANSI wrappers/cursor control before measuring visual width per line
     const visualLines = narrowFrame
-      .replace(/^\r/, "")
-      .replace(/^(?:\x1b\[\d+A)?\r/, "")
-      .split("\n")
-      .map((l) => l.replace(/\x1b\[K$/, ""));
+      .replace(/^\x1b\[\?2026h/, "")
+      .replace(/\x1b\[\?2026l$/, "")
+      .replace(/^(?:\x1b\[2K|\x1b\[\d+A|\x1b\[G|\r)+/, "")
+      .replace(/\n$/, "")
+      .split("\n");
     expect(visualLines).toHaveLength(3);
     for (const line of visualLines) {
       expect(Bun.stringWidth(line)).toBeLessThanOrEqual(50);

@@ -1,9 +1,15 @@
 import { join } from "node:path";
-import { parseArgs } from "node:util";
-import { formatConfigForDisplay, resolveAppConfig, type AppConfig } from "./config.ts";
+import { defineCommand, renderUsage, runMain, type ArgsDef, type CommandDef } from "citty";
+import {
+  formatConfigForDisplay,
+  parseOptionalPositiveInt,
+  parseOptionalPositiveNumber,
+  resolveAppConfig,
+  type AppConfig,
+} from "./config.ts";
 import { runDev } from "./dev/serve.ts";
 import { runSetup } from "./dev/setup.ts";
-import { emitJson, logger, parseVerbosity, setVerbosity } from "./log.ts";
+import { emitJson, logger, parseVerbosity, setVerbosity, type VerbosityLevel } from "./log.ts";
 import {
   emitOutput,
   runBuild,
@@ -19,269 +25,390 @@ import {
 } from "./jobs/index.ts";
 import { publishData, workspaceStatus } from "./workspace/index.ts";
 
-const USAGE = `Usage: bun run <command> [flags]      (or: bun packages/pipeline/src/cli.ts <command>)
+const commonArgs = {
+  "env-file": { type: "string", description: "Path to explicit .env file" },
+  upstream: { type: "string", description: "Upstream git URL, local path, or fixture" },
+  data: { type: "string", description: "Data repository directory" },
+  out: { type: "string", description: "Output directory for built site data" },
+  "max-minutes": { type: "string", description: "Soft time budget in minutes for sync" },
+  "max-batches": { type: "string", description: "Maximum number of sync batches" },
+  "baseline-date": { type: "string", description: "Initial baseline date (YYYY-MM-DD)" },
+  provider: { type: "string", description: "AI provider (openai | deepseek | google | anthropic | mock)" },
+  model: { type: "string", description: "AI model ID override" },
+  "base-url": { type: "string", description: "AI provider base URL override" },
+  "reasoning-effort": { type: "string", description: "Reasoning effort level" },
+  "llm-concurrency": { type: "string", description: "Concurrent chapter translation calls" },
+  "max-input-tokens": { type: "string", description: "Soft input token budget per request" },
+  "max-output-tokens": { type: "string", description: "Soft output token budget per pass" },
+  "data-repo-url": { type: "string", description: "Public data repository URL" },
+  "upstream-repo-url": { type: "string", description: "Public upstream repository URL" },
+  jobs: { type: "string", alias: "j", description: "Parallel worker count" },
+  "fail-fast": {
+    type: "boolean",
+    description: "Abort on first LLM error",
+    negativeDescription: "Continue after LLM errors",
+  },
+  commit: {
+    type: "boolean",
+    description: "Commit checkpoint changes to the data repository",
+    negativeDescription: "Do not commit sync changes",
+  },
+  verbose: {
+    type: "string",
+    description: "Debug verbosity (1: steps, 2: docs/batches, 3: blocks)",
+  },
+} as const satisfies ArgsDef;
 
-Primitives
-  setup [--hooks]           One-time: .env.local, optional git hooks, workspace
-  config                    Resolved settings, where each comes from, workspace status
-  workspace [--fresh [--yes]] Ensure .work/: upstream (fixture | mirror | path) + data repo
-  sync                      Sync upstream commits and translate (budgeted)
-  validate-data             Validate the data repository
-  build-site                Build viewer JSON into SITE_OUT_DIR (dev server data)
-  build                     Build the Pages artifact into DIST_DIR (viewer + data)
-  preview                   Serve DIST_DIR like GitHub Pages
-  dev                       Vite dev server with live reload on data changes
-  publish:data [--yes]      Push committed data-repo work (dry run unless allowed)
-  check [--skip-typecheck] [--skip-test] [--skip-e2e]
-                            Typecheck, tests, e2e rehearsal of job:sync + job:deploy
+type CommonArgs = Record<string, unknown>;
 
-Jobs (what GitHub Actions runs; identical locally)
-  job ci                    = check
-  job sync [--yes]          = workspace → sync → validate → publish:data
-  job deploy                = workspace → validate → build
-
-Common flags
-  --env-file <path>  --upstream <url|path|fixture>
-  --data <dir>  --out <dir>  --provider <id>  --model <id>  --base-url <url>
-  --reasoning-effort <level>  --llm-concurrency <n>
-  --max-input-tokens <n>  --max-output-tokens <n>
-  --max-minutes <n>  --max-batches <n>  -j | --jobs <n>  --baseline-date <YYYY-MM-DD>
-  --fail-fast  --no-fail-fast  --no-commit  --data-repo-url <url>  --upstream-repo-url <url>
-  -v | -vv | -vvv | --verbose <1|2|3>   Debug verbosity (1: steps, 2: docs/batches, 3: blocks)
-
-Precedence: CLI flags > --env-file > shell env > DOTENV > .env.local > .env > defaults`;
-
-function printUsage(): void {
-  process.stderr.write(`${USAGE}\n`);
-}
-
-function parseOptionalFlagNumber(
-  raw: string | undefined,
-  flagName: string,
-  integerOnly: boolean,
-): number | undefined {
-  if (raw === undefined) return undefined;
-  const num = Number(raw);
-  const valid = integerOnly ? Number.isInteger(num) && num > 0 : Number.isFinite(num) && num > 0;
-  if (!valid) {
-    logger.error(`Invalid ${flagName} value: ${raw}`);
-    process.exit(1);
-  }
-  return num;
-}
-
-function fail(message: string): never {
-  logger.error(message);
-  process.exit(1);
-}
-
-function normalizeVerboseArgs(rawArgs: string[]): string[] {
+function normalizeAndExtractFlags(rawArgs: string[]): {
+  args: string[];
+  cliVerbosity?: VerbosityLevel;
+} {
   const out: string[] = [];
+  let hasFailFast = false;
+  let hasNoFailFast = false;
+  let cliVerbosity: VerbosityLevel | undefined;
+  let afterDoubleDash = false;
+
   for (let i = 0; i < rawArgs.length; i++) {
     const arg = rawArgs[i];
+    if (arg === "--") {
+      afterDoubleDash = true;
+      out.push(arg);
+      continue;
+    }
+    if (afterDoubleDash) {
+      out.push(arg);
+      continue;
+    }
+    if (arg === "--fail-fast") {
+      hasFailFast = true;
+      out.push(arg);
+      continue;
+    }
+    if (arg === "--no-fail-fast") {
+      hasNoFailFast = true;
+      out.push(arg);
+      continue;
+    }
     if (arg === "-v") {
+      cliVerbosity = 1;
       out.push("--verbose=1");
-    } else if (arg === "-vv") {
+      continue;
+    }
+    if (arg === "-vv") {
+      cliVerbosity = 2;
       out.push("--verbose=2");
-    } else if (arg === "-vvv") {
+      continue;
+    }
+    if (arg === "-vvv") {
+      cliVerbosity = 3;
       out.push("--verbose=3");
-    } else if (arg === "--verbose") {
+      continue;
+    }
+    if (arg === "--verbose") {
       const next = rawArgs[i + 1];
       if (next !== undefined && /^[0-3]$/.test(next)) {
+        cliVerbosity = parseVerbosity(next);
         out.push(`--verbose=${next}`);
         i++;
       } else {
+        cliVerbosity = 1;
         out.push("--verbose=1");
       }
-    } else {
-      out.push(arg);
+      continue;
     }
+    if (arg.startsWith("--verbose=")) {
+      cliVerbosity = parseVerbosity(arg.slice("--verbose=".length));
+      out.push(arg);
+      continue;
+    }
+    out.push(arg);
   }
-  return out;
+
+  if (hasFailFast && hasNoFailFast) {
+    throw new Error("Cannot combine --fail-fast and --no-fail-fast");
+  }
+
+  return { args: out, cliVerbosity };
 }
 
-async function main(): Promise<void> {
-  const args = process.argv.slice(2);
-  let subcommand = args[0];
-  if (!subcommand || subcommand === "-h" || subcommand === "--help") {
-    printUsage();
-    process.exit(subcommand ? 0 : 1);
+function assertKnownFlags(rawArgs: string[], allowedArgs: ArgsDef): void {
+  const longFlags = new Set<string>(["help", ...Object.keys(allowedArgs)]);
+  const shortFlags = new Set<string>(["h"]);
+  for (const [name, def] of Object.entries(allowedArgs)) {
+    if (def.type === "boolean") {
+      longFlags.add(`no-${name}`);
+    }
+    const alias = "alias" in def ? def.alias : undefined;
+    const aliases = Array.isArray(alias) ? alias : alias ? [alias] : [];
+    for (const a of aliases) {
+      if (a.length === 1) shortFlags.add(a);
+      else longFlags.add(a);
+    }
   }
 
-  const { values, positionals } = parseArgs({
-    args: normalizeVerboseArgs(args.slice(1)),
-    options: {
-      "env-file": { type: "string" },
-      upstream: { type: "string" },
-      data: { type: "string" },
-      out: { type: "string" },
-      "max-minutes": { type: "string" },
-      "max-batches": { type: "string" },
-      "baseline-date": { type: "string" },
-      provider: { type: "string" },
-      model: { type: "string" },
-      "base-url": { type: "string" },
-      "reasoning-effort": { type: "string" },
-      "llm-concurrency": { type: "string" },
-      "max-input-tokens": { type: "string" },
-      "max-output-tokens": { type: "string" },
-      "data-repo-url": { type: "string" },
-      "upstream-repo-url": { type: "string" },
-      jobs: { type: "string", short: "j" },
-      "fail-fast": { type: "boolean", default: false },
-      "no-fail-fast": { type: "boolean", default: false },
-      "no-commit": { type: "boolean", default: false },
-      fresh: { type: "boolean", default: false },
-      yes: { type: "boolean", short: "y", default: false },
-      hooks: { type: "boolean", default: false },
-      "skip-typecheck": { type: "boolean", default: false },
-      "skip-test": { type: "boolean", default: false },
-      "skip-e2e": { type: "boolean", default: false },
-      verbose: { type: "string" },
-      help: { type: "boolean", short: "h", default: false },
-    },
-    strict: true,
-    allowPositionals: true,
+  for (const token of rawArgs) {
+    if (token === "--") break;
+    if (token.startsWith("--")) {
+      const name = token.slice(2).split("=")[0];
+      if (!longFlags.has(name)) {
+        throw new Error(`Unknown option: --${name}`);
+      }
+    } else if (token.startsWith("-") && token.length > 1) {
+      for (const ch of token.slice(1)) {
+        if (!shortFlags.has(ch)) {
+          throw new Error(`Unknown option: -${ch}`);
+        }
+      }
+    }
+  }
+}
+
+function resolveRuntimeConfig(args: CommonArgs, rawArgs: string[], allowedArgs: ArgsDef): AppConfig {
+  assertKnownFlags(rawArgs, allowedArgs);
+  const str = (key: string): string | undefined => {
+    const val = args[key];
+    return typeof val === "string" ? val : undefined;
+  };
+  const cfg = resolveAppConfig({
+    envFile: str("env-file"),
+    upstream: str("upstream"),
+    data: str("data"),
+    out: str("out"),
+    dataRepoUrl: str("data-repo-url"),
+    upstreamRepoUrl: str("upstream-repo-url"),
+    baselineDate: str("baseline-date"),
+    maxMinutes: parseOptionalPositiveNumber(str("max-minutes"), "--max-minutes"),
+    maxBatches: parseOptionalPositiveInt(str("max-batches"), "--max-batches"),
+    provider: str("provider"),
+    model: str("model"),
+    baseUrl: str("base-url"),
+    reasoningEffort: str("reasoning-effort"),
+    llmConcurrency: parseOptionalPositiveInt(str("llm-concurrency"), "--llm-concurrency"),
+    maxInputTokens: parseOptionalPositiveInt(str("max-input-tokens"), "--max-input-tokens"),
+    maxOutputTokens: parseOptionalPositiveInt(str("max-output-tokens"), "--max-output-tokens"),
+    commitChanges: args.commit === false ? false : undefined,
+    failFast: typeof args["fail-fast"] === "boolean" ? args["fail-fast"] : undefined,
+    jobs: parseOptionalPositiveInt(str("jobs"), "--jobs"),
   });
 
-  if (values.help) {
-    printUsage();
-    process.exit(0);
-  }
-
-  if (subcommand === "job") {
-    const jobName = positionals[0];
-    if (!jobName) fail("missing job name (ci | sync | deploy)");
-    subcommand = `job:${jobName}`;
-  }
-
-  if (values["fail-fast"] && values["no-fail-fast"]) {
-    fail("Cannot combine --fail-fast and --no-fail-fast");
-  }
-
-  const cfg: AppConfig = resolveAppConfig({
-    envFile: values["env-file"],
-    upstream: values.upstream,
-    data: values.data,
-    out: values.out,
-    dataRepoUrl: values["data-repo-url"],
-    upstreamRepoUrl: values["upstream-repo-url"],
-    baselineDate: values["baseline-date"],
-    maxMinutes: parseOptionalFlagNumber(values["max-minutes"], "--max-minutes", false),
-    maxBatches: parseOptionalFlagNumber(values["max-batches"], "--max-batches", true),
-    provider: values.provider,
-    model: values.model,
-    baseUrl: values["base-url"],
-    reasoningEffort: values["reasoning-effort"],
-    llmConcurrency: parseOptionalFlagNumber(values["llm-concurrency"], "--llm-concurrency", true),
-    maxInputTokens: parseOptionalFlagNumber(values["max-input-tokens"], "--max-input-tokens", true),
-    maxOutputTokens: parseOptionalFlagNumber(values["max-output-tokens"], "--max-output-tokens", true),
-    commitChanges: values["no-commit"] ? false : undefined,
-    failFast: values["fail-fast"] ? true : values["no-fail-fast"] ? false : undefined,
-    jobs: parseOptionalFlagNumber(values.jobs, "--jobs", true),
-  });
-
-  if (values.verbose !== undefined) {
-    setVerbosity(parseVerbosity(values.verbose));
+  const verboseRaw = str("verbose");
+  if (verboseRaw !== undefined) {
+    setVerbosity(parseVerbosity(verboseRaw));
   } else {
     setVerbosity(parseVerbosity(process.env.VERBOSE));
   }
-
-  switch (subcommand) {
-    case "config": {
-      emitJson({ ...formatConfigForDisplay(cfg), workspace: workspaceStatus(cfg) }, true);
-      return;
-    }
-
-    case "setup":
-      await runSetup(cfg, { hooks: values.hooks });
-      return;
-
-    case "workspace": {
-      const { upstream } = await runWorkspace(cfg, { fresh: values.fresh, yes: values.yes });
-      emitJson({ upstream, dataDir: cfg.dataDir, ...workspaceStatus(cfg) }, true);
-      return;
-    }
-
-    case "sync": {
-      const { upstream } = await runWorkspace(cfg);
-      const result = await runSyncStep(cfg, upstream);
-      emitOutput("has_remaining", result.hasRemaining ? "true" : "false");
-      emitJson(result);
-      return;
-    }
-
-    case "validate-data": {
-      const result = await runValidateStep(cfg);
-      emitJson(result, true);
-      if (!result.ok) process.exit(1);
-      return;
-    }
-
-    case "build-site": {
-      await runWorkspace(cfg, { requireLocal: true });
-      const result = await runBuildSiteStep(cfg);
-      emitJson(result);
-      return;
-    }
-
-    case "build": {
-      await runWorkspace(cfg, { requireLocal: true });
-      const result = await runBuild(cfg);
-      emitJson(result);
-      return;
-    }
-
-    case "preview": {
-      const proc = Bun.spawn(["bun", "run", "preview", "--outDir", cfg.distDir], {
-        cwd: join(cfg.repoRoot, "packages", "viewer"),
-        stdin: "inherit",
-        stdout: "inherit",
-        stderr: "inherit",
-        env: childEnv(viewerEnv(cfg)),
-      });
-      process.exit(await proc.exited);
-    }
-
-    case "dev":
-      process.exit(await runDev(cfg));
-
-    case "publish:data": {
-      const result = publishData(cfg, { yes: values.yes });
-      emitJson({ pushed: result.pushed, reason: result.reason, commits: result.pending.length });
-      return;
-    }
-
-    case "check":
-    case "job:ci":
-      await runCheck(cfg, {
-        typecheck: !values["skip-typecheck"],
-        test: !values["skip-test"],
-        e2e: !values["skip-e2e"],
-      });
-      return;
-
-    case "job:sync": {
-      const result = await runSyncJob(cfg, { yes: values.yes });
-      emitJson({ sync: result.sync, published: result.publish?.pushed ?? false });
-      return;
-    }
-
-    case "job:deploy": {
-      const result = await runDeployJob(cfg);
-      emitJson({ distDir: cfg.distDir, ...result });
-      return;
-    }
-
-    default:
-      logger.error(`Unknown command: ${subcommand}`);
-      printUsage();
-      process.exit(1);
-  }
+  return cfg;
 }
 
-main().catch((err) => {
-  logger.error(err instanceof Error ? err.message : String(err));
-  if (process.env.DEBUG && err instanceof Error && err.stack) logger.error(err.stack);
-  process.exit(1);
+const configCmd = defineCommand({
+  meta: { name: "config", description: "Resolved settings, origins, and workspace status" },
+  args: commonArgs,
+  run({ args, rawArgs }) {
+    const cfg = resolveRuntimeConfig(args, rawArgs, commonArgs);
+    emitJson({ ...formatConfigForDisplay(cfg), workspace: workspaceStatus(cfg) }, true);
+  },
+});
+
+const setupArgs = {
+  ...commonArgs,
+  hooks: { type: "boolean", default: false, description: "Install repository git hooks" },
+} as const satisfies ArgsDef;
+
+const setupCmd = defineCommand({
+  meta: { name: "setup", description: "One-time setup: .env.local, optional git hooks, workspace" },
+  args: setupArgs,
+  async run({ args, rawArgs }) {
+    const cfg = resolveRuntimeConfig(args, rawArgs, setupArgs);
+    await runSetup(cfg, { hooks: Boolean(args.hooks) });
+  },
+});
+
+const workspaceArgs = {
+  ...commonArgs,
+  fresh: { type: "boolean", default: false, description: "Reset local data repository" },
+  yes: { type: "boolean", alias: "y", default: false, description: "Confirm destructive/remote action" },
+} as const satisfies ArgsDef;
+
+const workspaceCmd = defineCommand({
+  meta: { name: "workspace", description: "Ensure .work/ upstream and data repository" },
+  args: workspaceArgs,
+  async run({ args, rawArgs }) {
+    const cfg = resolveRuntimeConfig(args, rawArgs, workspaceArgs);
+    const { upstream } = await runWorkspace(cfg, {
+      fresh: Boolean(args.fresh),
+      yes: Boolean(args.yes),
+    });
+    emitJson({ upstream, dataDir: cfg.dataDir, ...workspaceStatus(cfg) }, true);
+  },
+});
+
+const syncCmd = defineCommand({
+  meta: { name: "sync", description: "Sync upstream commits and translate (budgeted)" },
+  args: commonArgs,
+  async run({ args, rawArgs }) {
+    const cfg = resolveRuntimeConfig(args, rawArgs, commonArgs);
+    const { upstream } = await runWorkspace(cfg);
+    const result = await runSyncStep(cfg, upstream);
+    emitOutput("has_remaining", result.hasRemaining ? "true" : "false");
+    emitJson(result);
+  },
+});
+
+const validateDataCmd = defineCommand({
+  meta: { name: "validate-data", description: "Validate the data repository" },
+  args: commonArgs,
+  async run({ args, rawArgs }) {
+    const cfg = resolveRuntimeConfig(args, rawArgs, commonArgs);
+    const result = await runValidateStep(cfg);
+    emitJson(result, true);
+    if (!result.ok) process.exit(1);
+  },
+});
+
+const buildSiteCmd = defineCommand({
+  meta: { name: "build-site", description: "Build viewer JSON into SITE_OUT_DIR" },
+  args: commonArgs,
+  async run({ args, rawArgs }) {
+    const cfg = resolveRuntimeConfig(args, rawArgs, commonArgs);
+    await runWorkspace(cfg, { requireLocal: true });
+    const result = await runBuildSiteStep(cfg);
+    emitJson(result);
+  },
+});
+
+const buildCmd = defineCommand({
+  meta: { name: "build", description: "Build the Pages artifact into DIST_DIR" },
+  args: commonArgs,
+  async run({ args, rawArgs }) {
+    const cfg = resolveRuntimeConfig(args, rawArgs, commonArgs);
+    await runWorkspace(cfg, { requireLocal: true });
+    const result = await runBuild(cfg);
+    emitJson(result);
+  },
+});
+
+const previewCmd = defineCommand({
+  meta: { name: "preview", description: "Serve DIST_DIR like GitHub Pages" },
+  args: commonArgs,
+  async run({ args, rawArgs }) {
+    const cfg = resolveRuntimeConfig(args, rawArgs, commonArgs);
+    const proc = Bun.spawn(["bun", "run", "preview", "--outDir", cfg.distDir], {
+      cwd: join(cfg.repoRoot, "packages", "viewer"),
+      stdin: "inherit",
+      stdout: "inherit",
+      stderr: "inherit",
+      env: childEnv(viewerEnv(cfg)),
+    });
+    process.exit(await proc.exited);
+  },
+});
+
+const devCmd = defineCommand({
+  meta: { name: "dev", description: "Vite dev server with live reload on data changes" },
+  args: commonArgs,
+  async run({ args, rawArgs }) {
+    const cfg = resolveRuntimeConfig(args, rawArgs, commonArgs);
+    process.exit(await runDev(cfg));
+  },
+});
+
+const publishArgs = {
+  ...commonArgs,
+  yes: { type: "boolean", alias: "y", default: false, description: "Push committed work to remote" },
+} as const satisfies ArgsDef;
+
+const publishDataCmd = defineCommand({
+  meta: { name: "publish:data", description: "Push committed data-repo work" },
+  args: publishArgs,
+  run({ args, rawArgs }) {
+    const cfg = resolveRuntimeConfig(args, rawArgs, publishArgs);
+    const result = publishData(cfg, { yes: Boolean(args.yes) });
+    emitJson({ pushed: result.pushed, reason: result.reason, commits: result.pending.length });
+  },
+});
+
+const checkArgs = {
+  ...commonArgs,
+  "skip-typecheck": { type: "boolean", default: false, description: "Skip TypeScript typecheck" },
+  "skip-test": { type: "boolean", default: false, description: "Skip unit/integration tests" },
+  "skip-e2e": { type: "boolean", default: false, description: "Skip end-to-end rehearsal" },
+} as const satisfies ArgsDef;
+
+const checkCmd = defineCommand({
+  meta: { name: "check", description: "Typecheck, tests, and E2E rehearsal" },
+  args: checkArgs,
+  async run({ args, rawArgs }) {
+    const cfg = resolveRuntimeConfig(args, rawArgs, checkArgs);
+    await runCheck(cfg, {
+      typecheck: !args["skip-typecheck"],
+      test: !args["skip-test"],
+      e2e: !args["skip-e2e"],
+    });
+  },
+});
+
+const jobCmd = defineCommand({
+  meta: { name: "job", description: "CI/CD workflow jobs" },
+  subCommands: {
+    ci: checkCmd,
+    sync: defineCommand({
+      meta: { name: "sync", description: "workspace → sync → validate → publish:data" },
+      args: publishArgs,
+      async run({ args, rawArgs }) {
+        const cfg = resolveRuntimeConfig(args, rawArgs, publishArgs);
+        const result = await runSyncJob(cfg, { yes: Boolean(args.yes) });
+        emitJson({ sync: result.sync, published: result.publish?.pushed ?? false });
+      },
+    }),
+    deploy: defineCommand({
+      meta: { name: "deploy", description: "workspace → validate → build" },
+      args: commonArgs,
+      async run({ args, rawArgs }) {
+        const cfg = resolveRuntimeConfig(args, rawArgs, commonArgs);
+        const result = await runDeployJob(cfg);
+        emitJson({ distDir: cfg.distDir, ...result });
+      },
+    }),
+  },
+});
+
+const mainCmd = defineCommand({
+  meta: {
+    name: "riscv-isa-manual-cn",
+    description: "RISC-V ISA Manual translation pipeline & viewer CLI",
+  },
+  subCommands: {
+    setup: setupCmd,
+    config: configCmd,
+    workspace: workspaceCmd,
+    sync: syncCmd,
+    "validate-data": validateDataCmd,
+    "build-site": buildSiteCmd,
+    build: buildCmd,
+    preview: previewCmd,
+    dev: devCmd,
+    "publish:data": publishDataCmd,
+    check: checkCmd,
+    job: jobCmd,
+  },
+});
+
+async function writeUsageToStderr<T extends ArgsDef>(
+  cmd: CommandDef<T>,
+  parent?: CommandDef<T>,
+): Promise<void> {
+  process.stderr.write(`${await renderUsage(cmd, parent)}\n`);
+}
+
+const { args: normalizedArgs, cliVerbosity } = normalizeAndExtractFlags(process.argv.slice(2));
+if (cliVerbosity !== undefined) {
+  setVerbosity(cliVerbosity);
+}
+
+runMain(mainCmd, {
+  rawArgs: normalizedArgs,
+  showUsage: writeUsageToStderr,
 });

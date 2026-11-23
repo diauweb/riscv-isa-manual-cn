@@ -1,4 +1,4 @@
-import cliProgress from "cli-progress";
+import { createLogUpdate } from "log-update";
 import { isCiEnv, isTruthyEnv } from "./config.ts";
 import { logger, setActiveProgress } from "./log.ts";
 
@@ -123,6 +123,12 @@ export function formatLlmProgress(snapshot: LlmProgressSnapshot): string {
   return `${up} ${down} tokens${rate}`;
 }
 
+function formatBarString(progress: number, barSize = 20): string {
+  const clamped = Math.min(1, Math.max(0, progress));
+  const filled = Math.round(clamped * barSize);
+  return "█".repeat(filled) + "░".repeat(Math.max(0, barSize - filled));
+}
+
 export function formatTranslateHeaderLine(params: {
   label: string;
   current: number;
@@ -137,9 +143,7 @@ export function formatTranslateHeaderLine(params: {
   const safeCurrent = Math.min(safeTotal, Math.max(0, Math.floor(params.current)));
   const progress = safeTotal > 0 ? safeCurrent / safeTotal : 0;
   const pct = Math.round(progress * 100);
-  const barSize = params.barSize ?? 20;
-  const filled = Math.round(progress * barSize);
-  const barStr = "█".repeat(filled) + "░".repeat(Math.max(0, barSize - filled));
+  const barStr = formatBarString(progress, params.barSize ?? 20);
   const elapsed = formatDuration(params.elapsedMs ?? 0);
   return `${params.label} [${barStr}] ${safeCurrent}/${safeTotal} (${pct}%) | ${params.activeWorkers} actives | ${params.donePages} / ${params.totalPages} Pages | ${elapsed}`;
 }
@@ -297,8 +301,113 @@ function createCiSummaryProgress(label: string, total: number): ProgressBar {
   };
 }
 
+function resolveMaxColumns(stream: ProgressStream): number {
+  return stream.columns && stream.columns > 0 ? stream.columns : stream.isTTY ? 80 : 200;
+}
+
+function createTerminalUpdater(
+  stream: ProgressStream,
+  buildLines: () => string[],
+): {
+  render: (force?: boolean) => void;
+  finish: (summaryText?: string) => void;
+} {
+  const isDefaultStream = stream === process.stderr;
+  const logUpdate = createLogUpdate(stream as NodeJS.WritableStream, {
+    showCursor: !isDefaultStream,
+  });
+
+  let hasRendered = false;
+  let lastRenderAt = 0;
+  let throttleTimer: ReturnType<typeof setTimeout> | null = null;
+  let tickTimer: ReturnType<typeof setInterval> | null = null;
+  let finished = false;
+
+  const cancelThrottle = () => {
+    if (throttleTimer) {
+      clearTimeout(throttleTimer);
+      throttleTimer = null;
+    }
+  };
+
+  const render = (force = false) => {
+    if (finished) return;
+    if (isDefaultStream && !force && hasRendered) {
+      const elapsed = Date.now() - lastRenderAt;
+      if (elapsed < 50) {
+        if (!throttleTimer) {
+          throttleTimer = setTimeout(() => {
+            throttleTimer = null;
+            render(true);
+          }, 50 - elapsed);
+          throttleTimer.unref?.();
+        }
+        return;
+      }
+    }
+    cancelThrottle();
+
+    const maxCols = resolveMaxColumns(stream);
+    const frame = buildLines()
+      .map((line) => truncateToColumns(line, maxCols))
+      .join("\n");
+    logUpdate(frame);
+    hasRendered = true;
+    lastRenderAt = Date.now();
+  };
+
+  const onProcessExit = () => {
+    logUpdate.done();
+  };
+
+  if (isDefaultStream) {
+    process.once("exit", onProcessExit);
+    setActiveProgress({
+      clearLine() {
+        cancelThrottle();
+        logUpdate.clear();
+        hasRendered = false;
+      },
+      render() {
+        render(true);
+      },
+    });
+    tickTimer = setInterval(() => {
+      render(true);
+    }, 200);
+    tickTimer.unref?.();
+  }
+
+  render(true);
+
+  const finish = (summaryText?: string) => {
+    if (finished) return;
+    finished = true;
+    cancelThrottle();
+    if (tickTimer) {
+      clearInterval(tickTimer);
+      tickTimer = null;
+    }
+    logUpdate.clear();
+    logUpdate.done();
+    if (isDefaultStream) {
+      setActiveProgress(null);
+      process.removeListener("exit", onProcessExit);
+    }
+    if (summaryText !== undefined) {
+      if (isDefaultStream) {
+        logger.success(summaryText);
+      } else {
+        stream.write(`${summaryText}\n`);
+      }
+    }
+  };
+
+  return { render, finish };
+}
+
 /**
- * Creates a terminal progress bar on stderr for local development using `cli-progress`.
+ * Creates a terminal progress bar on stderr for local development using `log-update`.
  * Returns a CI summary tracker in CI (emitting one line on `done()`), or a no-op otherwise.
  */
 export function createProgress(options: ProgressOptions): ProgressBar {
@@ -315,97 +424,39 @@ export function createProgress(options: ProgressOptions): ProgressBar {
   }
 
   const stream: ProgressStream = options.stream ?? process.stderr;
-  const isDefaultStream = stream === process.stderr;
   const startedAt = Date.now();
   let current = 0;
   let detail = "";
-  let finished = false;
 
-  const bar = new cliProgress.SingleBar(
-    {
-      format: (opts, params, payload) => {
-        const barStr = cliProgress.Format.BarFormat(params.progress, opts);
-        const pct = Math.round(params.progress * 100);
-        const elapsed = formatDuration(Date.now() - startedAt);
-        const suffix = payload.detail ? ` | ${payload.detail}` : "";
-        return `${payload.label} [${barStr}] ${params.value}/${params.total} (${pct}%) | ${elapsed}${suffix}`;
-      },
-      barCompleteChar: "█",
-      barIncompleteChar: "░",
-      barsize: 20,
-      stream: stream as NodeJS.WriteStream,
-      noTTYOutput: false,
-      hideCursor: isDefaultStream,
-      clearOnComplete: true,
-      stopOnComplete: false,
-      synchronousUpdate: !isDefaultStream,
-      fps: isDefaultStream ? 10 : 2000,
-    },
-    cliProgress.Presets.shades_classic,
-  );
-
-  bar.start(options.total, 0, { label: options.label, detail: "" });
-
-  const tickTimer = isDefaultStream
-    ? setInterval(() => {
-        if (!finished) bar.render();
-      }, 200)
-    : null;
-  tickTimer?.unref?.();
-
-  if (isDefaultStream) {
-    setActiveProgress({
-      clearLine() {
-        stream.write("\r\x1b[2K");
-      },
-      render() {
-        bar.render();
-      },
-    });
-  }
+  const updater = createTerminalUpdater(stream, () => {
+    const ratio = options.total > 0 ? current / options.total : 0;
+    const barStr = formatBarString(ratio);
+    const pct = Math.round(ratio * 100);
+    const elapsed = formatDuration(Date.now() - startedAt);
+    const suffix = detail ? ` | ${detail}` : "";
+    return [`${options.label} [${barStr}] ${current}/${options.total} (${pct}%) | ${elapsed}${suffix}`];
+  });
 
   return {
     update(nextCurrent: number, nextDetail?: string) {
-      if (finished) return;
       current = Math.min(options.total, Math.max(0, nextCurrent));
       if (nextDetail !== undefined) {
         detail = nextDetail.replace(/\s+/g, " ").trim();
       }
-      bar.update(current, { label: options.label, detail });
-      if (!isDefaultStream) bar.render();
+      updater.render(true);
     },
     increment(nextDetail?: string) {
-      if (finished) return;
       current = Math.min(options.total, current + 1);
       if (nextDetail !== undefined) {
         detail = nextDetail.replace(/\s+/g, " ").trim();
       }
-      bar.update(current, { label: options.label, detail });
-      if (!isDefaultStream) bar.render();
+      updater.render(true);
     },
     done(summary?: string | ProgressDoneOptions) {
-      if (finished) return;
-      finished = true;
-      if (tickTimer) clearInterval(tickTimer);
-      bar.stop();
-      if (isDefaultStream) {
-        setActiveProgress(null);
-      }
-      const text = formatDoneSummary(options.label, current, options.total, startedAt, summary);
-      if (isDefaultStream) {
-        logger.success(text);
-      } else {
-        stream.write(`${text}\n`);
-      }
+      updater.finish(formatDoneSummary(options.label, current, options.total, startedAt, summary));
     },
     clear() {
-      if (finished) return;
-      finished = true;
-      if (tickTimer) clearInterval(tickTimer);
-      bar.stop();
-      if (isDefaultStream) {
-        setActiveProgress(null);
-      }
+      updater.finish();
     },
   };
 }
@@ -438,7 +489,7 @@ function createCiSummaryTranslateProgress(label: string, total: number): Transla
 }
 
 /**
- * Creates a multi-line terminal progress display on stderr for the translation stage:
+ * Creates a multi-line terminal progress display on stderr for the translation stage using `log-update`:
  * one overall bar header line followed by `concurrency` fixed worker status lines.
  * Returns a CI summary tracker in CI (emitting one line on `done()`), or a no-op otherwise.
  */
@@ -456,7 +507,6 @@ export function createTranslateProgress(options: TranslateProgressOptions): Tran
   }
 
   const stream: ProgressStream = options.stream ?? process.stderr;
-  const isDefaultStream = stream === process.stderr;
   const startedAt = Date.now();
   const workerCount = Math.max(1, Math.floor(options.concurrency));
   const slots: Array<TranslateWorkerState | null> = new Array(workerCount).fill(null);
@@ -465,54 +515,11 @@ export function createTranslateProgress(options: TranslateProgressOptions): Tran
   let current = 0;
   let donePages = 0;
   let totalPages = Math.max(0, Math.floor(options.totalPages ?? 0));
-  let hasRendered = false;
-  let renderedLineCount = 0;
-  let lastFrame = "";
-  let lastRenderAt = 0;
-  let throttleTimer: ReturnType<typeof setTimeout> | null = null;
-  let tickTimer: ReturnType<typeof setInterval> | null = null;
-  let finished = false;
-  let cursorRestored = false;
 
-  const cancelTimer = () => {
-    if (throttleTimer) {
-      clearTimeout(throttleTimer);
-      throttleTimer = null;
-    }
-  };
-
-  const clearBlock = () => {
-    cancelTimer();
-    if (!hasRendered) return;
-    const moveUp = renderedLineCount > 1 ? `\x1b[${renderedLineCount - 1}A` : "";
-    stream.write(`${moveUp}\r\x1b[0J`);
-    hasRendered = false;
-    renderedLineCount = 0;
-    lastFrame = "";
-  };
-
-  const renderBlock = (force = false) => {
-    if (finished) return;
-    if (isDefaultStream && !force && hasRendered) {
-      const elapsed = Date.now() - lastRenderAt;
-      if (elapsed < 50) {
-        if (!throttleTimer) {
-          throttleTimer = setTimeout(() => {
-            throttleTimer = null;
-            renderBlock(true);
-          }, 50 - elapsed);
-          throttleTimer.unref?.();
-        }
-        return;
-      }
-    }
-    cancelTimer();
-
+  const updater = createTerminalUpdater(stream, () => {
     const now = Date.now();
     const activeWorkers = slots.reduce((n, s) => n + (s !== null ? 1 : 0), 0);
-    const maxCols =
-      stream.columns && stream.columns > 0 ? stream.columns : stream.isTTY ? 80 : 200;
-    const rawLines = [
+    const lines = [
       formatTranslateHeaderLine({
         label: options.label,
         current,
@@ -527,89 +534,26 @@ export function createTranslateProgress(options: TranslateProgressOptions): Tran
       const slot = slots[i];
       const workerElapsedMs =
         slot !== null ? now - (slot.startedAt ?? slotStartedAt[i] ?? now) : 0;
-      rawLines.push(formatWorkerProgressLine(i, workerCount, slot, workerElapsedMs));
+      lines.push(formatWorkerProgressLine(i, workerCount, slot, workerElapsedMs));
     }
-    const lines = rawLines.map((line) => truncateToColumns(line, maxCols));
-    const frame = lines.join("\n");
-    if (hasRendered && frame === lastFrame) {
-      return;
-    }
-
-    const prefix = hasRendered
-      ? `${renderedLineCount > 1 ? `\x1b[${renderedLineCount - 1}A` : ""}\r`
-      : "\r";
-    const body = lines.map((l) => `${l}\x1b[K`).join("\n");
-    stream.write(`${prefix}${body}`);
-    hasRendered = true;
-    renderedLineCount = lines.length;
-    lastFrame = frame;
-    lastRenderAt = now;
-  };
-
-  const restoreCursor = () => {
-    if (isDefaultStream && !cursorRestored) {
-      cursorRestored = true;
-      stream.write("\x1b[?25h");
-    }
-  };
-
-  const onProcessExit = () => {
-    restoreCursor();
-  };
-
-  if (isDefaultStream) {
-    stream.write("\x1b[?25l");
-    process.once("exit", onProcessExit);
-    setActiveProgress({
-      clearLine() {
-        clearBlock();
-      },
-      render() {
-        renderBlock(true);
-      },
-    });
-  }
-
-  const cleanup = () => {
-    if (tickTimer) {
-      clearInterval(tickTimer);
-      tickTimer = null;
-    }
-    clearBlock();
-    if (isDefaultStream) {
-      setActiveProgress(null);
-      process.removeListener("exit", onProcessExit);
-      restoreCursor();
-    }
-  };
-
-  renderBlock(true);
-
-  if (isDefaultStream) {
-    tickTimer = setInterval(() => {
-      renderBlock(true);
-    }, 200);
-    tickTimer.unref?.();
-  }
+    return lines;
+  });
 
   return {
     update(nextCurrent: number, pages?: { donePages: number; totalPages: number }) {
-      if (finished) return;
       current = Math.min(options.total, Math.max(0, nextCurrent));
       if (pages) {
         donePages = Math.max(0, pages.donePages);
         totalPages = Math.max(0, pages.totalPages);
       }
-      renderBlock(true);
+      updater.render(true);
     },
     setPages(nextDone: number, nextTotal: number) {
-      if (finished) return;
       donePages = Math.max(0, nextDone);
       totalPages = Math.max(0, nextTotal);
-      renderBlock(true);
+      updater.render(true);
     },
     setWorker(slotIndex: number, state: TranslateWorkerState, forceRender = true) {
-      if (finished) return;
       if (slotIndex < 0 || slotIndex >= workerCount) return;
       if (state.startedAt !== undefined) {
         slotStartedAt[slotIndex] = state.startedAt;
@@ -620,30 +564,19 @@ export function createTranslateProgress(options: TranslateProgressOptions): Tran
         slotStartedAt[slotIndex] = Date.now();
       }
       slots[slotIndex] = state;
-      renderBlock(forceRender);
+      updater.render(forceRender);
     },
     clearWorker(slotIndex: number) {
-      if (finished) return;
       if (slotIndex < 0 || slotIndex >= workerCount) return;
       slots[slotIndex] = null;
       slotStartedAt[slotIndex] = null;
-      renderBlock(true);
+      updater.render(true);
     },
     done(summary?: string | ProgressDoneOptions) {
-      if (finished) return;
-      finished = true;
-      cleanup();
-      const text = formatDoneSummary(options.label, current, options.total, startedAt, summary);
-      if (isDefaultStream) {
-        logger.success(text);
-      } else {
-        stream.write(`${text}\n`);
-      }
+      updater.finish(formatDoneSummary(options.label, current, options.total, startedAt, summary));
     },
     clear() {
-      if (finished) return;
-      finished = true;
-      cleanup();
+      updater.finish();
     },
   };
 }

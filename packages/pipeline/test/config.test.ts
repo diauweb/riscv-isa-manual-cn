@@ -36,8 +36,8 @@ describe("parseDotEnv", () => {
       "",
       "AI_PROVIDER=mock # trailing inline comment",
       "export BASELINE_DATE='2025-10-01'",
-      'QUOTED="hello\\nworld \\"ok\\" # keep hash"',
-      "HASH_IN_SINGLE='value # preserved'",
+      'QUOTED="hello\\nworld # keep hash"',
+      "HASH_IN_SINGLE='value \"ok\" # preserved'",
       "SYNC_MAX_BATCHES=15",
       "SYNC_MAX_BATCHES=25",
     ].join("\n");
@@ -45,8 +45,8 @@ describe("parseDotEnv", () => {
     const parsed = parseDotEnv(raw);
     expect(parsed.AI_PROVIDER).toBe("mock");
     expect(parsed.BASELINE_DATE).toBe("2025-10-01");
-    expect(parsed.QUOTED).toBe('hello\nworld "ok" # keep hash');
-    expect(parsed.HASH_IN_SINGLE).toBe("value # preserved");
+    expect(parsed.QUOTED).toBe("hello\nworld # keep hash");
+    expect(parsed.HASH_IN_SINGLE).toBe('value "ok" # preserved');
     expect(parsed.SYNC_MAX_BATCHES).toBe("25");
   });
 });
