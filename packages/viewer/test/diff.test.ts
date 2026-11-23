@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { buildCompareRows } from "../src/utils/diff";
+import { buildCompareRows, stripHtmlToText } from "../src/utils/diff";
 import type { RenderedUnit, ResolvedChapter } from "../src/types";
 
 function makePara(unitId: string, enText: string, zhText = "译文"): RenderedUnit {
@@ -258,5 +258,32 @@ describe("buildCompareRows multi-hop alignment and explicit headings", () => {
     expect(rows[0].changeKind).toBe("modified");
     expect(rows[0].baseBlock?.unit_id).toBe(v1);
     expect(rows[0].targetBlock?.unit_id).toBe(v2);
+  });
+});
+
+describe("stripHtmlToText", () => {
+  it("preserves paragraph breaks, <br>, table cell separators, and decoded entities", () => {
+    const html = [
+      "<p>First &amp; second<br/>next line</p>",
+      "<table><tr><th>A &lt; B</th><td>val &gt; 0</td></tr></table>",
+    ].join("");
+    expect(stripHtmlToText(html)).toBe("First & second\nnext line\nA < B | val > 0 |");
+  });
+
+  it("extracts TeX annotation once from KaTeX markup without duplicating .katex-html", () => {
+    const katexHtml = [
+      "<p>Compute ",
+      '<span class="katex">',
+      '<span class="katex-mathml"><math xmlns="http://www.w3.org/1998/Math/MathML"><semantics>',
+      "<mrow><msup><mi>x</mi><mn>2</mn></msup><mo>+</mo><msup><mi>y</mi><mn>2</mn></msup></mrow>",
+      '<annotation encoding="application/x-tex">x^2 + y^2</annotation>',
+      "</semantics></math></span>",
+      '<span class="katex-html" aria-hidden="true"><span class="base"><span>x2+y2</span></span></span>',
+      "</span>",
+      " quickly.</p>",
+    ].join("");
+    const out = stripHtmlToText(katexHtml);
+    expect(out).toBe("Compute x^2 + y^2 quickly.");
+    expect(out).not.toContain("x2+y2");
   });
 });

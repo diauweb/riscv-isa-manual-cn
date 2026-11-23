@@ -9,18 +9,129 @@ import {
   type ResolvedChapter,
 } from "../types";
 
+const BLOCK_TAGS = new Set(["p", "div", "li", "tr", "h1", "h2", "h3", "h4", "h5", "h6", "pre"]);
+
+function extractDomText(node: Node, chunks: string[]): void {
+  if (node.nodeType === 3) {
+    chunks.push(node.nodeValue ?? "");
+    return;
+  }
+  if (node.nodeType !== 1) return;
+  const el = node as Element;
+  const tag = el.tagName.toLowerCase();
+  if (tag === "script" || tag === "style") return;
+  if (tag === "br") {
+    chunks.push("\n");
+    return;
+  }
+  for (const child of el.childNodes) {
+    extractDomText(child, chunks);
+  }
+  if (tag === "td" || tag === "th") {
+    chunks.push(" | ");
+  } else if (BLOCK_TAGS.has(tag)) {
+    chunks.push("\n");
+  }
+}
+
+function findMatchingSpanClose(html: string, openTagEnd: number): number {
+  const tokenRe = /(<\/?span\b[^>]*>)/gi;
+  tokenRe.lastIndex = openTagEnd;
+  let depth = 1;
+  let match: RegExpExecArray | null;
+  while ((match = tokenRe.exec(html)) !== null) {
+    const token = match[0];
+    if (token.startsWith("</")) {
+      depth -= 1;
+      if (depth === 0) return match.index + token.length;
+    } else if (!token.endsWith("/>")) {
+      depth += 1;
+    }
+  }
+  return -1;
+}
+
+function stripBalancedSpanByClass(slice: string, className: string): string {
+  const re = new RegExp(
+    `<span\\b[^>]*class=(?:"[^"]*\\b${className}\\b[^"]*"|'[^']*\\b${className}\\b[^']*')[^>]*>`,
+    "gi",
+  );
+  let out = "";
+  let cursor = 0;
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(slice)) !== null) {
+    const start = match.index;
+    const end = findMatchingSpanClose(slice, start + match[0].length);
+    if (end === -1) break;
+    out += slice.slice(cursor, start);
+    cursor = end;
+    re.lastIndex = end;
+  }
+  return cursor === 0 ? slice : out + slice.slice(cursor);
+}
+
+function collapseKatexHtmlFallback(html: string): string {
+  if (!html.includes("katex")) return html;
+  const katexRe = /<span\b[^>]*class=(?:"[^"]*\bkatex\b[^"]*"|'[^']*\bkatex\b[^']*')[^>]*>/gi;
+  let out = "";
+  let cursor = 0;
+  let match: RegExpExecArray | null;
+  while ((match = katexRe.exec(html)) !== null) {
+    const start = match.index;
+    const end = findMatchingSpanClose(html, start + match[0].length);
+    if (end === -1) break;
+    const slice = html.slice(start, end);
+    const annMatch =
+      /<annotation\b[^>]*encoding=(?:"application\/x-tex"|'application\/x-tex')[^>]*>([\s\S]*?)<\/annotation>/i.exec(
+        slice,
+      );
+    let replacement: string;
+    if (annMatch) {
+      replacement = annMatch[1].trim();
+    } else if (slice.includes("katex-mathml")) {
+      replacement = stripBalancedSpanByClass(slice, "katex-html");
+    } else {
+      replacement = slice;
+    }
+    out += html.slice(cursor, start) + replacement;
+    cursor = end;
+    katexRe.lastIndex = end;
+  }
+  return cursor === 0 ? html : out + html.slice(cursor);
+}
+
+function normalizeStrippedText(raw: string): string {
+  return raw.replace(/[ \t]+\n/g, "\n").replace(/\n{3,}/g, "\n\n").trim();
+}
+
 /**
  * Strip HTML tags from rendered fragments so word-level diffs can be
  * displayed safely as React text nodes without broken tag fragments.
  */
 export function stripHtmlToText(htmlOrRaw: string): string {
-  const withNewlines = htmlOrRaw
+  if (typeof DOMParser !== "undefined") {
+    const doc = new DOMParser().parseFromString(htmlOrRaw, "text/html");
+    for (const el of doc.body.querySelectorAll(".katex")) {
+      const tex = el.querySelector('annotation[encoding="application/x-tex"]')?.textContent?.trim();
+      if (tex) {
+        el.replaceWith(doc.createTextNode(tex));
+      } else if (el.querySelector(".katex-mathml")) {
+        el.querySelector(".katex-html")?.remove();
+      }
+    }
+    const chunks: string[] = [];
+    extractDomText(doc.body, chunks);
+    return normalizeStrippedText(chunks.join(""));
+  }
+
+  const collapsed = collapseKatexHtmlFallback(htmlOrRaw);
+  const withNewlines = collapsed
     .replace(/<br\s*\/?>/gi, "\n")
     .replace(/<\/(p|div|li|tr|h[1-6]|pre)>/gi, "\n")
     .replace(/<\/t[dh]>/gi, " | ");
   const noTags = withNewlines.replace(/<[^>]+>/g, "");
   const decoded = decodeHtmlEntities(noTags);
-  return decoded.replace(/[ \t]+\n/g, "\n").replace(/\n{3,}/g, "\n\n").trim();
+  return normalizeStrippedText(decoded);
 }
 
 export function computeTextWordDiff(before: string, after: string): Change[] {
