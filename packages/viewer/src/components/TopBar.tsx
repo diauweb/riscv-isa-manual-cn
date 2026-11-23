@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
+import { RadioGroup } from "radix-ui";
 import {
   ArrowRight,
   ArrowUp,
@@ -184,17 +185,19 @@ const SettingsPanel: React.FC<{
       {/* --------------------------------------------------- reading mode */}
       <div className="space-y-1.5">
         <div className="text-[11.5px] font-medium text-[var(--fg-faint)]">阅读模式</div>
-        <div role="radiogroup" aria-label="阅读模式" className="grid grid-cols-4 gap-1.5">
+        <RadioGroup.Root
+          value={settings.lang}
+          onValueChange={(v) => update("lang", v as ReadingLang)}
+          aria-label="阅读模式"
+          className="grid grid-cols-4 gap-1.5"
+        >
           {READING_MODES.map((m) => {
             const active = settings.lang === m.value;
             return (
-              <button
+              <RadioGroup.Item
                 key={m.value}
-                type="button"
-                role="radio"
-                aria-checked={active}
+                value={m.value}
                 title={m.title}
-                onClick={() => update("lang", m.value)}
                 className={cx(
                   "flex min-h-[3.25rem] cursor-pointer flex-col items-center justify-center gap-1 rounded-xl border px-1.5 py-2 text-[12px] transition-colors",
                   active
@@ -204,10 +207,10 @@ const SettingsPanel: React.FC<{
               >
                 <span className="flex h-4 items-center justify-center">{m.graphic}</span>
                 <span className="leading-none">{m.label}</span>
-              </button>
+              </RadioGroup.Item>
             );
           })}
-        </div>
+        </RadioGroup.Root>
       </div>
 
       {/* -------------------------------------------- appearance & sizing */}
@@ -215,6 +218,7 @@ const SettingsPanel: React.FC<{
         <div className="flex items-center gap-3">
           <span className="w-9 shrink-0 text-[13px] text-[var(--fg-muted)]">外观</span>
           <Segmented
+            ariaLabel="外观"
             className="min-w-0 flex-1"
             value={settings.theme}
             onChange={(v) => update("theme", v)}
@@ -254,6 +258,7 @@ const SettingsPanel: React.FC<{
         <div className="flex items-center gap-3">
           <span className="w-9 shrink-0 text-[13px] text-[var(--fg-muted)]">字号</span>
           <Segmented
+            ariaLabel="字号"
             className="min-w-0 flex-1"
             value={settings.fontSize}
             onChange={(v) => update("fontSize", v)}

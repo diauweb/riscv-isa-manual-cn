@@ -1,7 +1,7 @@
 import React, { useEffect, useId, useRef, useState } from "react";
-import { createPortal } from "react-dom";
+import { Dialog, Popover as RadixPopover, RadioGroup, Switch as RadixSwitch } from "radix-ui";
 import { X } from "lucide-react";
-import { useBodyScrollLock, useMediaQuery } from "../lib/scroll";
+import { useMediaQuery } from "../lib/scroll";
 
 export function cx(...parts: Array<string | false | null | undefined>): string {
   return parts.filter(Boolean).join(" ");
@@ -91,6 +91,8 @@ function isInsideOverflowingScrollArea(
   return false;
 }
 
+const noopToggle = () => {};
+
 /**
  * Click-to-open popover anchored to its trigger on desktop, and presented as a
  * top-down sheet on mobile (`< 640px`) matching top-bar trigger placement.
@@ -106,12 +108,9 @@ export const Popover: React.FC<{
 }> = ({ trigger, children, align = "left", className, panelClassName, mobileTitle, ariaLabel }) => {
   const [open, setOpen] = useState(false);
   const [vvMaxHeight, setVvMaxHeight] = useState<number | null>(null);
-  const ref = useRef<HTMLDivElement>(null);
   const sheetRef = useRef<HTMLDivElement>(null);
   const touchStart = useRef<{ x: number; y: number; inScroll: boolean } | null>(null);
   const isMobile = useMediaQuery("(max-width: 639px)");
-
-  useBodyScrollLock(open && isMobile);
 
   useEffect(() => {
     if (!open || !isMobile) {
@@ -129,111 +128,105 @@ export const Popover: React.FC<{
     };
   }, [open, isMobile]);
 
-  useEffect(() => {
-    if (!open) return;
-    const onDown = (e: PointerEvent) => {
-      const target = e.target as Node | null;
-      if (ref.current?.contains(target)) return;
-      if (sheetRef.current?.contains(target)) return;
-      setOpen(false);
-    };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setOpen(false);
-    };
-    document.addEventListener("pointerdown", onDown);
-    document.addEventListener("keydown", onKey);
-    return () => {
-      document.removeEventListener("pointerdown", onDown);
-      document.removeEventListener("keydown", onKey);
-    };
-  }, [open]);
-
   const close = () => setOpen(false);
   const headerTitle = mobileTitle ?? ariaLabel;
+  // Radix Trigger.asChild wires its own click toggle handler; pass a no-op so
+  // callers that bind `onClick={toggle}` do not double-flip `open`.
+  const triggerNode = trigger({ open, toggle: noopToggle });
+
+  if (isMobile) {
+    return (
+      <Dialog.Root open={open} onOpenChange={setOpen}>
+        <div className={cx("relative", className)}>
+          <Dialog.Trigger asChild>{triggerNode}</Dialog.Trigger>
+        </div>
+        <Dialog.Portal>
+          <Dialog.Overlay className="fade-in fixed inset-0 z-[58] bg-black/30 backdrop-blur-[1px] sm:hidden" />
+          <Dialog.Content
+            ref={sheetRef}
+            aria-describedby={undefined}
+            aria-label={headerTitle}
+            style={vvMaxHeight ? { maxHeight: `${vvMaxHeight}px` } : undefined}
+            onTouchStart={(e) => {
+              const t = e.touches[0];
+              if (!t) return;
+              touchStart.current = {
+                x: t.clientX,
+                y: t.clientY,
+                inScroll: isInsideOverflowingScrollArea(e.target, sheetRef.current),
+              };
+            }}
+            onTouchEnd={(e) => {
+              const start = touchStart.current;
+              touchStart.current = null;
+              const t = e.changedTouches[0];
+              if (!start || !t || start.inScroll) return;
+              const dx = t.clientX - start.x;
+              const dy = t.clientY - start.y;
+              if (dy < -40 && Math.abs(dy) > Math.abs(dx) * 1.2) {
+                close();
+              }
+            }}
+            className="slide-in-down fixed inset-x-0 top-0 z-[58] flex max-h-[85dvh] w-full flex-col overflow-hidden rounded-b-2xl border-b border-[var(--line)] bg-[var(--bg-elevated)] pt-[env(safe-area-inset-top)] pr-[env(safe-area-inset-right)] pl-[env(safe-area-inset-left)] shadow-[var(--shadow-pop)] outline-none sm:hidden"
+          >
+            {headerTitle ? (
+              <div
+                data-sheet-header=""
+                className="flex shrink-0 items-center justify-between border-b border-[var(--line)] px-4 py-2.5 select-none"
+              >
+                <Dialog.Title className="text-[14px] font-semibold text-[var(--fg)]">
+                  {headerTitle}
+                </Dialog.Title>
+                <Dialog.Close asChild>
+                  <button
+                    type="button"
+                    aria-label="关闭"
+                    className="-mr-1.5 inline-flex h-8 w-8 cursor-pointer items-center justify-center rounded-lg text-[var(--fg-faint)] hover:bg-[var(--bg-subtle)] hover:text-[var(--fg)] active:bg-[var(--bg-subtle)]"
+                  >
+                    <X className="h-4 w-4" />
+                  </button>
+                </Dialog.Close>
+              </div>
+            ) : (
+              <Dialog.Title className="sr-only">弹出面板</Dialog.Title>
+            )}
+            <div className="flex min-h-0 flex-1 flex-col overflow-y-auto overscroll-contain">
+              {children(close)}
+            </div>
+            <div
+              data-sheet-handle=""
+              onClick={close}
+              className="flex shrink-0 cursor-pointer items-center justify-center pt-1.5 pb-2.5 select-none"
+            >
+              <span className="h-1 w-9 rounded-full bg-[var(--line-strong)]" />
+            </div>
+          </Dialog.Content>
+        </Dialog.Portal>
+      </Dialog.Root>
+    );
+  }
 
   return (
-    <div ref={ref} className={cx("relative", className)}>
-      {trigger({ open, toggle: () => setOpen((o) => !o) })}
-      {open &&
-        (isMobile
-          ? createPortal(
-              <div className="fixed inset-0 z-[58] flex flex-col justify-start sm:hidden">
-                <div
-                  className="fade-in absolute inset-0 bg-black/30 backdrop-blur-[1px]"
-                  onClick={close}
-                />
-                <div
-                  ref={sheetRef}
-                  role="dialog"
-                  aria-modal="true"
-                  aria-label={headerTitle}
-                  style={vvMaxHeight ? { maxHeight: `${vvMaxHeight}px` } : undefined}
-                  onTouchStart={(e) => {
-                    const t = e.touches[0];
-                    if (!t) return;
-                    touchStart.current = {
-                      x: t.clientX,
-                      y: t.clientY,
-                      inScroll: isInsideOverflowingScrollArea(e.target, sheetRef.current),
-                    };
-                  }}
-                  onTouchEnd={(e) => {
-                    const start = touchStart.current;
-                    touchStart.current = null;
-                    const t = e.changedTouches[0];
-                    if (!start || !t || start.inScroll) return;
-                    const dx = t.clientX - start.x;
-                    const dy = t.clientY - start.y;
-                    if (dy < -40 && Math.abs(dy) > Math.abs(dx) * 1.2) {
-                      close();
-                    }
-                  }}
-                  className="slide-in-down relative flex max-h-[85dvh] w-full flex-col overflow-hidden rounded-b-2xl border-b border-[var(--line)] bg-[var(--bg-elevated)] pt-[env(safe-area-inset-top)] pr-[env(safe-area-inset-right)] pl-[env(safe-area-inset-left)] shadow-[var(--shadow-pop)]"
-                >
-                  {headerTitle && (
-                    <div
-                      data-sheet-header=""
-                      className="flex shrink-0 items-center justify-between border-b border-[var(--line)] px-4 py-2.5 select-none"
-                    >
-                      <span className="text-[14px] font-semibold text-[var(--fg)]">
-                        {headerTitle}
-                      </span>
-                      <button
-                        type="button"
-                        onClick={close}
-                        aria-label="关闭"
-                        className="-mr-1.5 inline-flex h-8 w-8 cursor-pointer items-center justify-center rounded-lg text-[var(--fg-faint)] hover:bg-[var(--bg-subtle)] hover:text-[var(--fg)] active:bg-[var(--bg-subtle)]"
-                      >
-                        <X className="h-4 w-4" />
-                      </button>
-                    </div>
-                  )}
-                  <div className="flex min-h-0 flex-1 flex-col overflow-y-auto overscroll-contain">
-                    {children(close)}
-                  </div>
-                  <div
-                    data-sheet-handle=""
-                    onClick={close}
-                    className="flex shrink-0 cursor-pointer items-center justify-center pt-1.5 pb-2.5 select-none"
-                  >
-                    <span className="h-1 w-9 rounded-full bg-[var(--line-strong)]" />
-                  </div>
-                </div>
-              </div>,
-              document.body,
-            )
-          : (
-              <div
-                className={cx(
-                  "pop-in absolute top-full z-50 mt-2 max-w-[calc(100vw-1.5rem)] rounded-xl border border-[var(--line)] bg-[var(--bg-elevated)] shadow-[var(--shadow-pop)]",
-                  align === "right" ? "right-0" : "left-0",
-                  panelClassName,
-                )}
-              >
-                {children(close)}
-              </div>
-            ))}
-    </div>
+    <RadixPopover.Root open={open} onOpenChange={setOpen}>
+      <div className={cx("relative", className)}>
+        <RadixPopover.Trigger asChild>{triggerNode}</RadixPopover.Trigger>
+      </div>
+      <RadixPopover.Portal>
+        <RadixPopover.Content
+          side="bottom"
+          align={align === "right" ? "end" : "start"}
+          sideOffset={8}
+          collisionPadding={8}
+          aria-label={ariaLabel}
+          className={cx(
+            "pop-in z-50 max-w-[calc(100vw-1.5rem)] rounded-xl border border-[var(--line)] bg-[var(--bg-elevated)] shadow-[var(--shadow-pop)] outline-none",
+            panelClassName,
+          )}
+        >
+          {children(close)}
+        </RadixPopover.Content>
+      </RadixPopover.Portal>
+    </RadixPopover.Root>
   );
 };
 
@@ -242,28 +235,29 @@ export function Segmented<T extends string>({
   options,
   onChange,
   className,
+  ariaLabel,
 }: {
   value: T;
   options: Array<{ value: T; label: React.ReactNode; title?: string }>;
   onChange: (v: T) => void;
   className?: string;
+  ariaLabel?: string;
 }) {
   return (
-    <div
-      role="radiogroup"
+    <RadioGroup.Root
+      value={value}
+      onValueChange={(v) => onChange(v as T)}
+      aria-label={ariaLabel}
       className={cx(
         "flex rounded-lg bg-[var(--bg-subtle)] p-0.5 text-[13px]",
         className,
       )}
     >
       {options.map((o) => (
-        <button
+        <RadioGroup.Item
           key={o.value}
-          type="button"
-          role="radio"
-          aria-checked={value === o.value}
+          value={o.value}
           title={o.title}
-          onClick={() => onChange(o.value)}
           className={cx(
             "min-h-8 flex-1 cursor-pointer rounded-md px-2 py-1.5 transition-colors sm:min-h-0 sm:py-1",
             value === o.value
@@ -272,9 +266,9 @@ export function Segmented<T extends string>({
           )}
         >
           {o.label}
-        </button>
+        </RadioGroup.Item>
       ))}
-    </div>
+    </RadioGroup.Root>
   );
 }
 
@@ -283,43 +277,42 @@ export const Switch: React.FC<{
   onChange: (v: boolean) => void;
   label: React.ReactNode;
   hint?: React.ReactNode;
-}> = ({ checked, onChange, label, hint }) => (
-  <div
-    onClick={() => onChange(!checked)}
-    className="flex cursor-pointer items-center justify-between gap-3 rounded-lg px-2 py-2 -mx-2 transition-colors select-none hover:bg-[var(--bg-subtle)]/75 active:bg-[var(--bg-subtle)] sm:py-1.5"
-  >
-    <span className="min-w-0">
-      <span className="block text-[13.5px] leading-snug text-[var(--fg)] sm:text-[13px]">
-        {label}
-      </span>
-      {hint && (
-        <span className="mt-0.5 block text-[11.5px] leading-snug text-[var(--fg-faint)]">
-          {hint}
-        </span>
-      )}
-    </span>
-    <button
-      type="button"
-      role="switch"
-      aria-checked={checked}
-      onClick={(e) => {
-        e.stopPropagation();
-        onChange(!checked);
-      }}
-      className={cx(
-        "relative h-5.5 w-10 shrink-0 cursor-pointer rounded-full transition-colors sm:h-5 sm:w-9",
-        checked ? "bg-[var(--accent)]" : "bg-[var(--line-strong)]",
-      )}
+}> = ({ checked, onChange, label, hint }) => {
+  const id = useId();
+  return (
+    <label
+      htmlFor={id}
+      className="flex cursor-pointer items-center justify-between gap-3 rounded-lg px-2 py-2 -mx-2 transition-colors select-none hover:bg-[var(--bg-subtle)]/75 active:bg-[var(--bg-subtle)] sm:py-1.5"
     >
-      <span
-        className={cx(
-          "absolute top-0.5 left-0.5 h-4.5 w-4.5 rounded-full bg-white shadow transition-transform sm:h-4 sm:w-4",
-          checked && "translate-x-4.5 sm:translate-x-4",
+      <span className="min-w-0">
+        <span className="block text-[13.5px] leading-snug text-[var(--fg)] sm:text-[13px]">
+          {label}
+        </span>
+        {hint && (
+          <span className="mt-0.5 block text-[11.5px] leading-snug text-[var(--fg-faint)]">
+            {hint}
+          </span>
         )}
-      />
-    </button>
-  </div>
-);
+      </span>
+      <RadixSwitch.Root
+        id={id}
+        checked={checked}
+        onCheckedChange={onChange}
+        className={cx(
+          "relative h-5.5 w-10 shrink-0 cursor-pointer rounded-full transition-colors sm:h-5 sm:w-9",
+          checked ? "bg-[var(--accent)]" : "bg-[var(--line-strong)]",
+        )}
+      >
+        <RadixSwitch.Thumb
+          className={cx(
+            "absolute top-0.5 left-0.5 h-4.5 w-4.5 rounded-full bg-white shadow transition-transform sm:h-4 sm:w-4",
+            checked && "translate-x-4.5 sm:translate-x-4",
+          )}
+        />
+      </RadixSwitch.Root>
+    </label>
+  );
+};
 
 export const IconButton = React.forwardRef<
   HTMLButtonElement,

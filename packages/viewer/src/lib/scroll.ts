@@ -73,27 +73,6 @@ export function useScrollProgress(): number {
   return p;
 }
 
-let activeScrollLocks = 0;
-let savedOverflow = "";
-
-/** Lock document body scrolling while a mobile drawer, sheet, or modal is open. */
-export function useBodyScrollLock(locked: boolean): void {
-  useEffect(() => {
-    if (!locked) return;
-    if (activeScrollLocks === 0) {
-      savedOverflow = document.body.style.overflow;
-      document.body.style.overflow = "hidden";
-    }
-    activeScrollLocks += 1;
-    return () => {
-      activeScrollLocks = Math.max(0, activeScrollLocks - 1);
-      if (activeScrollLocks === 0) {
-        document.body.style.overflow = savedOverflow;
-      }
-    };
-  }, [locked]);
-}
-
 /** Reactive CSS media query hook. */
 export function useMediaQuery(query: string): boolean {
   const [matches, setMatches] = useState(() =>

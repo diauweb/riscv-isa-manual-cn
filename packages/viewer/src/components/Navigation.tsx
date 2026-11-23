@@ -1,8 +1,8 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
+import { Dialog } from "radix-ui";
 import { Search, X } from "lucide-react";
 import type { ResolvedChapter, SiteVolume, VolumeId } from "../types";
 import type { ReadingLang } from "../lib/settings";
-import { useBodyScrollLock } from "../lib/scroll";
 import {
   cleanChapterTitle,
   formatTocChapterTitle,
@@ -114,6 +114,7 @@ const BookNavContent: React.FC<
         <div className="flex items-center gap-2 border-b border-[var(--line)] px-3 py-2">
           {volumes.length > 1 ? (
             <Segmented
+              ariaLabel="选择卷册"
               className="min-w-0 flex-1"
               value={volume?.id ?? "unpriv"}
               onChange={(v) => onSelectVolume(v as VolumeId)}
@@ -244,17 +245,6 @@ export const BookNav: React.FC<BookNavProps> = (props) => {
   const touchStart = useRef<{ x: number; y: number } | null>(null);
   const { mobileOpen, onCloseMobile } = props;
 
-  useBodyScrollLock(mobileOpen);
-
-  useEffect(() => {
-    if (!mobileOpen) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onCloseMobile();
-    };
-    document.addEventListener("keydown", onKey);
-    return () => document.removeEventListener("keydown", onKey);
-  }, [mobileOpen, onCloseMobile]);
-
   return (
     <>
       <aside className="hidden w-[17rem] shrink-0 border-r border-[var(--line)] lg:block">
@@ -262,10 +252,11 @@ export const BookNav: React.FC<BookNavProps> = (props) => {
           <BookNavContent {...props} filter={filter} onChangeFilter={setFilter} />
         </div>
       </aside>
-      {mobileOpen && (
-        <div className="fixed inset-0 z-50 lg:hidden">
-          <div className="fade-in absolute inset-0 bg-black/30" onClick={onCloseMobile} />
-          <aside
+      <Dialog.Root open={mobileOpen} onOpenChange={(next) => !next && onCloseMobile()}>
+        <Dialog.Portal>
+          <Dialog.Overlay className="fade-in fixed inset-0 z-50 bg-black/30 lg:hidden" />
+          <Dialog.Content
+            aria-describedby={undefined}
             onTouchStart={(e) => {
               const t = e.touches[0];
               if (t) touchStart.current = { x: t.clientX, y: t.clientY };
@@ -281,17 +272,18 @@ export const BookNav: React.FC<BookNavProps> = (props) => {
                 onCloseMobile();
               }
             }}
-            className="slide-in-left absolute inset-y-0 left-0 h-dvh w-[19.5rem] max-w-[86vw] bg-[var(--bg)] pt-[env(safe-area-inset-top)] pl-[env(safe-area-inset-left)] shadow-xl"
+            className="slide-in-left fixed inset-y-0 left-0 z-50 h-dvh w-[19.5rem] max-w-[86vw] bg-[var(--bg)] pt-[env(safe-area-inset-top)] pl-[env(safe-area-inset-left)] shadow-xl outline-none lg:hidden"
           >
+            <Dialog.Title className="sr-only">章节目录</Dialog.Title>
             <BookNavContent
               {...props}
               filter={filter}
               onChangeFilter={setFilter}
               isMobileDrawer
             />
-          </aside>
-        </div>
-      )}
+          </Dialog.Content>
+        </Dialog.Portal>
+      </Dialog.Root>
     </>
   );
 };
