@@ -534,3 +534,392 @@ export type SearchEntry = z.infer<typeof SearchEntrySchema>;
 
 export const SearchIndexSchema = z.array(SearchEntrySchema);
 export type SearchIndex = z.infer<typeof SearchIndexSchema>;
+
+// ===========================================================================
+// Structured-Data Tools Artifacts (`tools/catalog.json`, `tools/inst-details.json`,
+// `tools/csrs.json`, `tools/normative.json`)
+// ===========================================================================
+
+export const ToolsSourceModeSchema = z.enum(["live", "fixture"]);
+export type ToolsSourceMode = z.infer<typeof ToolsSourceModeSchema>;
+
+export const ToolsXlenSchema = z.union([z.literal(32), z.literal(64)]);
+export type ToolsXlen = z.infer<typeof ToolsXlenSchema>;
+
+/**
+ * Normalized requirement / `definedBy` expression AST extracted from RISC-V UDB.
+ */
+export type ToolsRequirementExpr =
+  | { kind: "ext"; name: string; version?: string }
+  | { kind: "xlen"; xlen: 32 | 64 }
+  | { kind: "allOf"; items: ToolsRequirementExpr[] }
+  | { kind: "anyOf"; items: ToolsRequirementExpr[] }
+  | { kind: "oneOf"; items: ToolsRequirementExpr[] }
+  | { kind: "not"; item: ToolsRequirementExpr }
+  | { kind: "idl"; expr: string; reason?: string };
+
+export const ToolsRequirementExprSchema: z.ZodType<ToolsRequirementExpr> = z.lazy(() =>
+  z.discriminatedUnion("kind", [
+    z
+      .object({
+        kind: z.literal("ext"),
+        name: z.string().min(1),
+        version: z.string().min(1).optional(),
+      })
+      .strict(),
+    z
+      .object({
+        kind: z.literal("xlen"),
+        xlen: ToolsXlenSchema,
+      })
+      .strict(),
+    z
+      .object({
+        kind: z.literal("allOf"),
+        items: z.array(ToolsRequirementExprSchema).min(1),
+      })
+      .strict(),
+    z
+      .object({
+        kind: z.literal("anyOf"),
+        items: z.array(ToolsRequirementExprSchema).min(1),
+      })
+      .strict(),
+    z
+      .object({
+        kind: z.literal("oneOf"),
+        items: z.array(ToolsRequirementExprSchema).min(1),
+      })
+      .strict(),
+    z
+      .object({
+        kind: z.literal("not"),
+        item: ToolsRequirementExprSchema,
+      })
+      .strict(),
+    z
+      .object({
+        kind: z.literal("idl"),
+        expr: z.string().min(1),
+        reason: z.string().optional(),
+      })
+      .strict(),
+  ]),
+);
+
+// ---------------------------------------------------------------------------
+// Instructions
+// ---------------------------------------------------------------------------
+
+export const ToolsInstLengthSchema = z.union([z.literal(16), z.literal(32)]);
+export type ToolsInstLength = z.infer<typeof ToolsInstLengthSchema>;
+
+export const ToolsCatalogInstSchema = z
+  .object({
+    /** Unique key into `ToolsInstDetails.instructions` (usually `name`, or `${name}@rv32`/`${name}@rv64` for split encodings). */
+    id: z.string().min(1),
+    name: z.string().min(1),
+    long_name: z.string(),
+    exts: z.array(z.string().min(1)),
+    defined_by: ToolsRequirementExprSchema.optional(),
+    /** Present when encoding or instruction definition is restricted to RV32 or RV64. */
+    xlen: ToolsXlenSchema.optional(),
+    length: ToolsInstLengthSchema,
+    /** Bit pattern string of length 16 or 32 containing `'0'`, `'1'`, `'-'`. */
+    pattern: z.string().regex(/^[01-]{16}$|^[01-]{32}$/),
+    /** Unsigned 32-bit integer of fixed `'1'` bits (`(word & mask) >>> 0 === match`). */
+    match: z.number().int().nonnegative(),
+    /** Unsigned 32-bit integer of fixed `'0'`/`'1'` bit positions. */
+    mask: z.number().int().nonnegative(),
+    assembly: z.string(),
+    /** Ordered variable names for compact display without loading `inst-details.json`. */
+    variables: z.array(z.string().min(1)),
+    manual_anchor: AnchorTargetSchema.optional(),
+  })
+  .strict();
+export type ToolsCatalogInst = z.infer<typeof ToolsCatalogInstSchema>;
+
+export const ToolsInstVariableSchema = z
+  .object({
+    name: z.string().min(1),
+    /** Bit location spec such as `"31-20"`, `"12|6-2"`, `"31|7|30-25|11-8"`. */
+    location: z.string().min(1),
+    sign_extend: z.boolean().optional(),
+    left_shift: z.number().int().nonnegative().optional(),
+    /** Forbidden raw field values (normalized from UDB `not: number | number[]`). */
+    not: z.array(z.number().int()).optional(),
+  })
+  .strict();
+export type ToolsInstVariable = z.infer<typeof ToolsInstVariableSchema>;
+
+export const ToolsInstDetailSchema = z
+  .object({
+    id: z.string().min(1),
+    name: z.string().min(1),
+    variables: z.array(ToolsInstVariableSchema),
+    description: z.string(),
+    /** Optional UDB IDL pseudocode (`operation()`). */
+    operation: z.string().optional(),
+  })
+  .strict();
+export type ToolsInstDetail = z.infer<typeof ToolsInstDetailSchema>;
+
+export const ToolsInstDetailsSchema = z
+  .object({
+    instructions: z.record(z.string(), ToolsInstDetailSchema),
+  })
+  .strict();
+export type ToolsInstDetails = z.infer<typeof ToolsInstDetailsSchema>;
+
+// ---------------------------------------------------------------------------
+// CSRs & Debug Registers
+// ---------------------------------------------------------------------------
+
+export const ToolsCsrKindSchema = z.enum(["csr", "debug_core", "debug_dm"]);
+export type ToolsCsrKind = z.infer<typeof ToolsCsrKindSchema>;
+
+export const ToolsCsrPrivModeSchema = z.enum(["U", "S", "M", "VS", "D", "DM"]);
+export type ToolsCsrPrivMode = z.infer<typeof ToolsCsrPrivModeSchema>;
+
+export const ToolsCsrLengthSchema = z.union([
+  z.literal(32),
+  z.literal(64),
+  z.enum(["XLEN", "MXLEN", "SXLEN", "VSXLEN", "DXLEN"]),
+]);
+export type ToolsCsrLength = z.infer<typeof ToolsCsrLengthSchema>;
+
+export const ToolsCatalogCsrSchema = z
+  .object({
+    /** Unique key into `ToolsCsrs.csrs` (normally `name`, or `${kind}:${name}` on collision). */
+    id: z.string().min(1),
+    name: z.string().min(1),
+    long_name: z.string(),
+    address: z.number().int().nonnegative(),
+    address_hex: z.string().regex(/^0x[0-9a-f]+$/),
+    kind: ToolsCsrKindSchema,
+    priv_mode: ToolsCsrPrivModeSchema,
+    length: ToolsCsrLengthSchema,
+    writable: z.boolean(),
+    exts: z.array(z.string().min(1)),
+    defined_by: ToolsRequirementExprSchema.optional(),
+    field_count: z.number().int().nonnegative(),
+    manual_anchor: AnchorTargetSchema.optional(),
+  })
+  .strict();
+export type ToolsCatalogCsr = z.infer<typeof ToolsCatalogCsrSchema>;
+
+export const ToolsCsrFieldValueSchema = z
+  .object({
+    value: z.string().min(1),
+    name: z.string().optional(),
+    description: z.string().optional(),
+  })
+  .strict();
+export type ToolsCsrFieldValue = z.infer<typeof ToolsCsrFieldValueSchema>;
+
+export const ToolsCsrFieldSchema = z
+  .object({
+    name: z.string().min(1),
+    long_name: z.string().optional(),
+    /** Bit location on RV32 (e.g. `"31"`, `"12-11"`, `"31-0"`). Omitted if field is RV64-only. */
+    location_rv32: z.string().min(1).optional(),
+    /** Bit location on RV64 (e.g. `"63-60"`, `"12-11"`, `"63-0"`). Omitted if field is RV32-only. */
+    location_rv64: z.string().min(1).optional(),
+    /** Access type (`RW`, `RO`, `WARL`, `WLRL`, `WPRI`, `RO-H`, `RW-H`, `RW-R`, `RW-RH`, `WARZ`, `W1`, `R/W1C`, `DYNAMIC`). */
+    type: z.string().min(1),
+    reset_value: z.string().optional(),
+    description: z.string().optional(),
+    values: z.array(ToolsCsrFieldValueSchema).optional(),
+    reserved: z.boolean().optional(),
+  })
+  .strict();
+export type ToolsCsrField = z.infer<typeof ToolsCsrFieldSchema>;
+
+export const ToolsCsrDetailSchema = z
+  .object({
+    id: z.string().min(1),
+    name: z.string().min(1),
+    description: z.string(),
+    fields: z.array(ToolsCsrFieldSchema),
+  })
+  .strict();
+export type ToolsCsrDetail = z.infer<typeof ToolsCsrDetailSchema>;
+
+export const ToolsCsrsSchema = z
+  .object({
+    csrs: z.record(z.string(), ToolsCsrDetailSchema),
+  })
+  .strict();
+export type ToolsCsrs = z.infer<typeof ToolsCsrsSchema>;
+
+// ---------------------------------------------------------------------------
+// Extensions, Profiles & Trap Causes
+// ---------------------------------------------------------------------------
+
+export const ToolsExtTypeSchema = z.enum(["unprivileged", "privileged"]);
+export type ToolsExtType = z.infer<typeof ToolsExtTypeSchema>;
+
+export const ToolsExtVersionSchema = z
+  .object({
+    version: z.string().min(1),
+    state: z.string().min(1),
+    ratification_date: z.string().optional(),
+  })
+  .strict();
+export type ToolsExtVersion = z.infer<typeof ToolsExtVersionSchema>;
+
+export const ToolsCatalogExtSchema = z
+  .object({
+    name: z.string().min(1),
+    long_name: z.string(),
+    type: ToolsExtTypeSchema,
+    description: z.string(),
+    state: z.string(),
+    version: z.string(),
+    ratification_date: z.string().optional(),
+    versions: z.array(ToolsExtVersionSchema),
+    requirements: ToolsRequirementExprSchema.optional(),
+    /** Directly required / implied extension names (convenience summary). */
+    implies: z.array(z.string().min(1)),
+    /** Directly conflicting extension names (`not` clauses). */
+    conflicts: z.array(z.string().min(1)),
+    manual_anchor: AnchorTargetSchema.optional(),
+  })
+  .strict();
+export type ToolsCatalogExt = z.infer<typeof ToolsCatalogExtSchema>;
+
+export const ToolsProfileExtPresenceSchema = z.enum([
+  "mandatory",
+  "optional",
+  "expansion",
+  "development",
+  "localized",
+]);
+export type ToolsProfileExtPresence = z.infer<typeof ToolsProfileExtPresenceSchema>;
+
+export const ToolsProfileExtEntrySchema = z
+  .object({
+    name: z.string().min(1),
+    presence: ToolsProfileExtPresenceSchema,
+    version: z.string().optional(),
+    note: z.string().optional(),
+  })
+  .strict();
+export type ToolsProfileExtEntry = z.infer<typeof ToolsProfileExtEntrySchema>;
+
+export const ToolsCatalogProfileSchema = z
+  .object({
+    name: z.string().min(1),
+    long_name: z.string(),
+    marketing_name: z.string().optional(),
+    release: z.string().min(1),
+    base: ToolsXlenSchema,
+    mode: z.enum(["U", "S"]),
+    state: z.string().optional(),
+    ratification_date: z.string().optional(),
+    extensions: z.array(ToolsProfileExtEntrySchema),
+    manual_anchor: AnchorTargetSchema.optional(),
+  })
+  .strict();
+export type ToolsCatalogProfile = z.infer<typeof ToolsCatalogProfileSchema>;
+
+export const ToolsTrapCauseSchema = z
+  .object({
+    code: z.number().int().nonnegative(),
+    interrupt: z.boolean(),
+    name: z.string().min(1),
+    label_en: z.string().min(1),
+    label_zh: z.string().min(1),
+    exts: z.array(z.string().min(1)),
+  })
+  .strict();
+export type ToolsTrapCause = z.infer<typeof ToolsTrapCauseSchema>;
+
+export const ToolsMetaSchema = z
+  .object({
+    generated_at: z.string(),
+    source_mode: ToolsSourceModeSchema,
+    udb_ref: z.string(),
+    debug_spec_ref: z.string(),
+    counts: z
+      .object({
+        instructions: z.number().int().nonnegative(),
+        csrs: z.number().int().nonnegative(),
+        debug_regs: z.number().int().nonnegative(),
+        extensions: z.number().int().nonnegative(),
+        profiles: z.number().int().nonnegative(),
+        trap_causes: z.number().int().nonnegative(),
+        normative_rules: z.number().int().nonnegative(),
+        params: z.number().int().nonnegative(),
+      })
+      .strict(),
+  })
+  .strict();
+export type ToolsMeta = z.infer<typeof ToolsMetaSchema>;
+
+export const ToolsCatalogSchema = z
+  .object({
+    meta: ToolsMetaSchema,
+    instructions: z.array(ToolsCatalogInstSchema),
+    csrs: z.array(ToolsCatalogCsrSchema),
+    extensions: z.array(ToolsCatalogExtSchema),
+    profiles: z.array(ToolsCatalogProfileSchema),
+    trap_causes: z.array(ToolsTrapCauseSchema),
+  })
+  .strict();
+export type ToolsCatalog = z.infer<typeof ToolsCatalogSchema>;
+
+// ---------------------------------------------------------------------------
+// Normative Rules & Implementation Parameters
+// ---------------------------------------------------------------------------
+
+export const ToolsNormativeScopeSchema = z.enum(["block", "inline"]);
+export type ToolsNormativeScope = z.infer<typeof ToolsNormativeScopeSchema>;
+
+export const ToolsNormativeRuleSchema = z
+  .object({
+    /** Rule ID without `norm:` prefix (e.g. `"add_op"`). */
+    id: z.string().min(1),
+    /** Manual anchor ID (e.g. `"norm:add_op"`). */
+    anchor_id: z.string().min(1),
+    volume_id: VolumeIdSchema,
+    chapter_id: z.string().min(1),
+    chapter_title_en: z.string(),
+    chapter_title_zh: z.string(),
+    section_id: z.string().min(1),
+    section_title_en: z.string().optional(),
+    section_title_zh: z.string().optional(),
+    unit_id: Hex32Schema,
+    scope: ToolsNormativeScopeSchema,
+    tags: z.array(z.string().min(1)),
+    summary: z.string(),
+    en_text: z.string(),
+    zh_text: z.string(),
+    en_html: z.string().optional(),
+    zh_html: z.string().optional(),
+    status: TranslationStatusSchema,
+  })
+  .strict();
+export type ToolsNormativeRule = z.infer<typeof ToolsNormativeRuleSchema>;
+
+export const ToolsParamSchema = z
+  .object({
+    name: z.string().min(1),
+    long_name: z.string(),
+    description: z.string(),
+    exts: z.array(z.string().min(1)),
+    defined_by: ToolsRequirementExprSchema.optional(),
+    schema_type: z.string().min(1),
+    schema_summary: z.string(),
+    manual_anchor: AnchorTargetSchema.optional(),
+  })
+  .strict();
+export type ToolsParam = z.infer<typeof ToolsParamSchema>;
+
+export const ToolsNormativeSchema = z
+  .object({
+    rules: z.array(ToolsNormativeRuleSchema),
+    params: z.array(ToolsParamSchema),
+  })
+  .strict();
+export type ToolsNormative = z.infer<typeof ToolsNormativeSchema>;
