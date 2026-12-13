@@ -43,7 +43,7 @@ interface InstToolProps {
 const PRESETS: Array<{ label: string; value: string; hint: string }> = [
   { label: "addi a0, a1, -16", value: "addi a0, a1, -16", hint: "汇编编码" },
   { label: "0x30200073", value: "0x30200073", hint: "mret" },
-  { label: "0x00002003", value: "0x00812083", hint: "lw ra, 8(sp)" },
+  { label: "0x00812083", value: "0x00812083", hint: "lw ra, 8(sp)" },
   { label: "beq t0, t1, 16", value: "beq t0, t1, 16", hint: "B-type 立即数" },
   { label: "0x0505", value: "0x0505", hint: "16位压缩 c.addi" },
 ];

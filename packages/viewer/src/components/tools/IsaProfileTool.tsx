@@ -37,7 +37,8 @@ const MARCH_PRESETS: Array<{ label: string; value: string; hint: string }> = [
   { label: "rv32imac", value: "rv32imac", hint: "嵌入式 32 位" },
   { label: "rv64gc_zba_zbb_zbs", value: "rv64gc_zba_zbb_zbs", hint: "含位操作" },
   { label: "rv64gcv", value: "rv64gcv", hint: "含向量 V" },
-  { label: "rv64id", value: "rv64id", hint: "缺少前置依赖示例" },
+  { label: "rv64id", value: "rv64id", hint: "隐式推导 F/Zicsr" },
+  { label: "rv64ic_zcf", value: "rv64ic_zcf", hint: "RV32 专属校验示例" },
   { label: "rv64gc_zfinx", value: "rv64gc_zfinx", hint: "扩展冲突示例" },
 ];
 

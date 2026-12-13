@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import {
   AlertTriangle,
@@ -80,6 +80,60 @@ function findRegByParam(csrs: ToolsCatalogCsr[], param?: string): ToolsCatalogCs
   return csrs.find((c) => c.name === "mstatus") ?? csrs[0];
 }
 
+const FieldHexInput: React.FC<{
+  ariaLabel: string;
+  valueHex: string;
+  maxValue: bigint;
+  onCommit: (next: bigint) => void;
+}> = ({ ariaLabel, valueHex, maxValue, onCommit }) => {
+  const [draft, setDraft] = useState(valueHex);
+  const [focused, setFocused] = useState(false);
+
+  useEffect(() => {
+    if (!focused) {
+      setDraft(valueHex);
+    }
+  }, [valueHex, focused]);
+
+  return (
+    <input
+      type="text"
+      aria-label={ariaLabel}
+      value={draft}
+      onFocus={() => setFocused(true)}
+      onBlur={() => {
+        setFocused(false);
+        const trimmed = draft.trim();
+        if (!trimmed) {
+          setDraft(valueHex);
+          return;
+        }
+        const p = parseHexBigInt(trimmed, 64);
+        if (p.ok) {
+          const clamped = p.value > maxValue ? maxValue : p.value;
+          onCommit(clamped);
+          setDraft(`0x${clamped.toString(16)}`);
+        } else {
+          setDraft(valueHex);
+        }
+      }}
+      onChange={(e) => {
+        const raw = e.target.value;
+        setDraft(raw);
+        const trimmed = raw.trim();
+        if (!trimmed || /^0[xXbB]$/.test(trimmed)) return;
+        const p = parseHexBigInt(trimmed, 64);
+        if (p.ok) {
+          const clamped = p.value > maxValue ? maxValue : p.value;
+          onCommit(clamped);
+        }
+      }}
+      spellCheck={false}
+      className="h-8 w-32 rounded-lg border border-[var(--line-strong)] bg-[var(--bg)] px-2.5 text-right font-mono text-[12.5px] tabular-nums text-[var(--fg)] outline-none focus:border-[var(--accent)]"
+    />
+  );
+};
+
 export const CsrTool: React.FC<CsrToolProps> = ({
   catalog,
   route,
@@ -117,13 +171,17 @@ export const CsrTool: React.FC<CsrToolProps> = ({
 
   const activeWidth: 32 | 64 = activeReg ? resolveCsrWidth(activeReg, xlen) : xlen;
   const [valInput, setValInput] = useState<string>(route.val ?? "0x0");
+  const lastPushedValRef = useRef<string | undefined>(route.val);
+  const lastRegIdRef = useRef<string | undefined>(activeReg?.id);
 
   useEffect(() => {
-    if (route.val !== undefined) {
-      setValInput(route.val);
-    } else {
-      setValInput("0x0");
+    const regChanged = activeReg?.id !== lastRegIdRef.current;
+    lastRegIdRef.current = activeReg?.id;
+    if (!regChanged && route.val === lastPushedValRef.current) {
+      return;
     }
+    lastPushedValRef.current = route.val;
+    setValInput(route.val ?? "0x0");
   }, [route.val, activeReg?.id]);
 
   const parsedVal = useMemo(
@@ -165,14 +223,18 @@ export const CsrTool: React.FC<CsrToolProps> = ({
 
   const commitValue = (next: bigint) => {
     const hex = formatHexBigInt(next, activeWidth);
+    const nextRouteVal = next === 0n ? undefined : hex;
+    lastPushedValRef.current = nextRouteVal;
     setValInput(hex);
-    onUpdateRoute({ val: next === 0n ? undefined : hex }, true);
+    onUpdateRoute({ val: nextRouteVal }, true);
   };
 
   const selectReg = (csr: ToolsCatalogCsr, presetVal?: string) => {
     setSelectedField(null);
     setHoveredField(null);
     const nextVal = presetVal ?? undefined;
+    lastPushedValRef.current = nextVal;
+    lastRegIdRef.current = csr.id;
     setValInput(nextVal ?? "0x0");
     onUpdateRoute({ reg: csr.name, val: nextVal }, true);
   };
@@ -425,10 +487,10 @@ export const CsrTool: React.FC<CsrToolProps> = ({
                       setValInput(raw);
                       const p = parseHexBigInt(raw, activeWidth);
                       if (p.ok) {
-                        onUpdateRoute(
-                          { val: p.value === 0n ? undefined : formatHexBigInt(p.value, activeWidth) },
-                          true,
-                        );
+                        const nextRouteVal =
+                          p.value === 0n ? undefined : formatHexBigInt(p.value, activeWidth);
+                        lastPushedValRef.current = nextRouteVal;
+                        onUpdateRoute({ val: nextRouteVal }, true);
                       }
                     }}
                     spellCheck={false}
@@ -702,21 +764,15 @@ export const CsrTool: React.FC<CsrToolProps> = ({
                                 </select>
                               </div>
                             ) : (
-                              <input
-                                type="text"
-                                aria-label={`编辑 ${ef.field.name}`}
-                                value={ef.hexValue}
-                                onChange={(e) => {
-                                  const p = parseHexBigInt(e.target.value, 64);
-                                  if (p.ok) {
-                                    const clamped = p.value > ef.maxValue ? ef.maxValue : p.value;
-                                    commitValue(
-                                      setCsrFieldValue(currentValue, ef, clamped, extracted.width),
-                                    );
-                                  }
-                                }}
-                                spellCheck={false}
-                                className="h-8 w-32 rounded-lg border border-[var(--line-strong)] bg-[var(--bg)] px-2.5 text-right font-mono text-[12.5px] tabular-nums text-[var(--fg)] outline-none focus:border-[var(--accent)]"
+                              <FieldHexInput
+                                ariaLabel={`编辑 ${ef.field.name}`}
+                                valueHex={ef.hexValue}
+                                maxValue={ef.maxValue}
+                                onCommit={(clamped) =>
+                                  commitValue(
+                                    setCsrFieldValue(currentValue, ef, clamped, extracted.width),
+                                  )
+                                }
                               />
                             )}
                           </div>
