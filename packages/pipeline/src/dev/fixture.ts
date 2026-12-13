@@ -26,7 +26,7 @@ const UNPRIV_V1 = [
   "",
   "RV32I provides qty:32[bits] registers `x0` through `x31` (see <<_memory_model>>).",
   "",
-  "The insn:add[] instruction adds two registers and writes `rd`.",
+  "[#norm:add_op]#The insn:add[] instruction adds two registers and writes `rd`.#",
   "",
   "[source,asm]",
   "----",
@@ -54,8 +54,9 @@ const UNPRIV_V2 = [
   "",
   "RV32I provides qty:32[bits] registers `x0` through `x31` (see <<_memory_model>>).",
   "",
-  "The insn:add[] instruction adds two registers and ignores overflow when writing `rd`.",
+  "[#norm:add_op]#The insn:add[] instruction adds two registers and ignores overflow when writing `rd`.#",
   "",
+  "[[norm:x0_hardwired]]",
   "Register `x0` is hardwired to 0.",
   "",
   "[source,asm]",
@@ -92,28 +93,53 @@ const PRIV_V2 = [
   "",
   "Machine mode is the highest privilege mode and is mandatory for every hart.",
   "",
+  "[[norm:mstatus_state]]",
   "The csr:mstatus[] register tracks the current operating state of the hart.",
 ].join("\n");
 
 const PRIV_V3 = PRIV_V2 + "\n\nThe `mtvec` register holds the trap vector base address.";
+
+const NORMATIVE_YAML_V2 = [
+  "normative_rule_definitions:",
+  "  - name: add_op",
+  "    summary: ADD computes sum of rs1 and rs2 ignoring arithmetic overflow.",
+  "    tags: [rv32i, arithmetic]",
+  "  - name: x0_hardwired",
+  "    summary: Register x0 is hardwired with all bits equal to 0.",
+  "    tags: [rv32i, registers]",
+  "  - name: mstatus_state",
+  "    summary: mstatus tracks and controls the hart operating state.",
+  "    tags: [machine, csr]",
+].join("\n");
 
 export const FIXTURE_COMMITS: FixtureCommit[] = [
   {
     date: "2024-04-01T10:00:00+00:00",
     message: "feat: initial RV32I and memory model chapters",
     tag: "20240411",
-    files: { "src/riscv-unprivileged.adoc": UNPRIV_V1 },
+    files: {
+      "src/riscv-unprivileged.adoc": UNPRIV_V1,
+      "normative_rule_defs/rv32i.yaml": NORMATIVE_YAML_V2,
+    },
   },
   {
     date: "2025-01-15T10:00:00+00:00",
     message: "docs: clarify ADD overflow, add x0 note and privileged volume",
     tag: "riscv-isa-release-20250115",
-    files: { "src/riscv-unprivileged.adoc": UNPRIV_V2, "src/riscv-privileged.adoc": PRIV_V2 },
+    files: {
+      "src/riscv-unprivileged.adoc": UNPRIV_V2,
+      "src/riscv-privileged.adoc": PRIV_V2,
+      "normative_rule_defs/rv32i.yaml": NORMATIVE_YAML_V2,
+    },
   },
   {
     date: "2025-06-01T10:00:00+00:00",
     message: "docs: reword x0, drop redundant memory-model sentence, add mtvec",
-    files: { "src/riscv-unprivileged.adoc": UNPRIV_V3, "src/riscv-privileged.adoc": PRIV_V3 },
+    files: {
+      "src/riscv-unprivileged.adoc": UNPRIV_V3,
+      "src/riscv-privileged.adoc": PRIV_V3,
+      "normative_rule_defs/rv32i.yaml": NORMATIVE_YAML_V2,
+    },
   },
 ];
 

@@ -66,6 +66,7 @@ import {
   type ResourceResolveContext,
 } from "../resources.ts";
 import { parseUnitToml } from "../toml/index.ts";
+import { buildToolsData, type BuildToolsDataResult } from "../tools/index.ts";
 
 export interface BuildSiteOptions {
   dataDir: string;
@@ -73,6 +74,9 @@ export interface BuildSiteOptions {
   dataRepoUrl?: string;
   upstreamRepoUrl?: string;
   upstreamDir?: string;
+  workDir?: string;
+  udbSource?: string;
+  debugSpecSource?: string;
   renderCache?: Map<string, string>;
   jobs?: number;
 }
@@ -83,6 +87,7 @@ export interface BuildSiteResult {
   chapters: number;
   packs: number;
   units: number;
+  tools: BuildToolsDataResult;
 }
 
 function walkTomlFiles(dir: string): string[] {
@@ -1525,11 +1530,25 @@ export async function buildSiteData(options: BuildSiteOptions): Promise<BuildSit
 
   writeFileSync(join(options.outDir, "search.json"), `${JSON.stringify(searchEntries)}\n`, "utf8");
 
+  const tools = await buildToolsData({
+    outDir: options.outDir,
+    workDir: options.workDir,
+    udbSource: options.udbSource,
+    debugSpecSource: options.debugSpecSource,
+    anchors: mergedAnchors.anchors,
+    defaultSnap,
+    defaultSha,
+    unitMap,
+    getRenderedHtml,
+    upstreamDir: options.upstreamDir,
+  });
+
   return {
     snapshots: siteSnapshots.length,
     trees: writtenTrees.size,
     chapters: writtenChapters.size,
     packs: writtenPacks.size,
     units: allUnitIds.size,
+    tools,
   };
 }

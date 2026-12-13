@@ -31,6 +31,15 @@ export const UPSTREAM_FIXTURE = "fixture";
 /** Special `DATA_REMOTE` value: initialise the data repo from `templates/data-repo`. */
 export const DATA_REMOTE_TEMPLATE = "template";
 
+/** Special `UDB_SOURCE` / `DEBUG_SPEC_SOURCE` value: use built-in deterministic offline fixture data. */
+export const TOOLS_SOURCE_FIXTURE = "fixture";
+
+export const DEFAULT_UDB_SOURCE =
+  "https://github.com/riscv/riscv-unified-db/releases/download/v0.1.0a0/resolved_spec-0.1.0a0.tar.gz";
+
+export const DEFAULT_DEBUG_SPEC_SOURCE =
+  "https://raw.githubusercontent.com/riscv/riscv-debug-spec/main/xml";
+
 export interface CliConfigOverrides {
   envFile?: string;
   upstream?: string;
@@ -91,6 +100,10 @@ export interface AppConfig {
   dataRemote: string;
   siteOutDir: string;
   distDir: string;
+  /** RISC-V Unified DB `resolved_spec` source: URL, local `.tar.gz`/dir, or `fixture`. */
+  udbSource: string;
+  /** RISC-V Debug Spec XML source: base URL, local XML dir, or `fixture`. */
+  debugSpecSource: string;
   dataRepoUrl: string;
   upstreamRepoUrl: string;
   dataRepo: string;
@@ -401,6 +414,23 @@ export function resolveAppConfig(
   );
   const distDir = resolvePathSetting(undefined, "DIST_DIR", "./packages/viewer/dist", loaded);
 
+  const resolveToolsSource = (envKey: string, defaultUrl: string): string => {
+    const raw = nonEmpty(env[envKey]);
+    if (!raw) {
+      return upstreamKind === "fixture" ? TOOLS_SOURCE_FIXTURE : defaultUrl;
+    }
+    if (raw.toLowerCase() === TOOLS_SOURCE_FIXTURE) {
+      return TOOLS_SOURCE_FIXTURE;
+    }
+    if (isRemoteGitOrHttpUrl(raw)) {
+      return raw;
+    }
+    const baseDir = loaded.valueSources[envKey] ?? loaded.repoRoot;
+    return isAbsolute(raw) ? raw : resolve(baseDir, raw);
+  };
+  const udbSource = resolveToolsSource("UDB_SOURCE", DEFAULT_UDB_SOURCE);
+  const debugSpecSource = resolveToolsSource("DEBUG_SPEC_SOURCE", DEFAULT_DEBUG_SPEC_SOURCE);
+
   // Data repository identity: explicit DATA_REPO, else derived from the GitHub owner in CI.
   const ghOwner = nonEmpty(env.GITHUB_REPOSITORY_OWNER);
   const dataRepo =
@@ -508,6 +538,8 @@ export function resolveAppConfig(
     dataRemote,
     siteOutDir,
     distDir,
+    udbSource,
+    debugSpecSource,
     dataRepoUrl:
       nonEmpty(cliOverrides.dataRepoUrl) ??
       nonEmpty(env.DATA_REPO_URL) ??
@@ -549,6 +581,8 @@ const DISPLAY_ORIGIN_KEYS = [
   "DATA_REPO_URL",
   "SITE_OUT_DIR",
   "DIST_DIR",
+  "UDB_SOURCE",
+  "DEBUG_SPEC_SOURCE",
   "WORK_DIR",
   "AI_PROVIDER",
   "AI_MODEL",
@@ -613,6 +647,8 @@ export function formatConfigForDisplay(
     dataRemote: config.dataRemote,
     siteOutDir: config.siteOutDir,
     distDir: config.distDir,
+    udbSource: config.udbSource,
+    debugSpecSource: config.debugSpecSource,
     dataRepoUrl: config.dataRepoUrl,
     upstreamRepoUrl: config.upstreamRepoUrl,
     dataRepo: config.dataRepo,

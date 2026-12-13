@@ -131,6 +131,7 @@ export async function runBuildSiteStep(
     "chapters",
     "packs",
     "meta",
+    "tools",
     "index.json",
     "anchors.json",
     "search.json",
@@ -151,6 +152,9 @@ export async function runBuildSiteStep(
     dataRepoUrl: cfg.dataRepoUrl || undefined,
     upstreamRepoUrl: cfg.upstreamRepoUrl || undefined,
     upstreamDir,
+    workDir: cfg.workDir,
+    udbSource: cfg.udbSource,
+    debugSpecSource: cfg.debugSpecSource,
     renderCache,
     jobs: cfg.jobs,
   });
@@ -372,6 +376,10 @@ async function runE2E(root: string, log: Logger): Promise<void> {
       "data/index.json",
       "data/anchors.json",
       "data/search.json",
+      "data/tools/catalog.json",
+      "data/tools/inst-details.json",
+      "data/tools/csrs.json",
+      "data/tools/normative.json",
     ]) {
       if (!existsSync(join(tmp, "dist", required))) {
         throw new Error(`e2e: expected artifact missing: dist/${required}`);

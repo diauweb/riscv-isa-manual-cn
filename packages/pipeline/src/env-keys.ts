@@ -34,6 +34,8 @@ export const CONFIG_ENV_KEYS = [
   "DATA_REPO_URL",
   "SITE_OUT_DIR",
   "DIST_DIR",
+  "UDB_SOURCE",
+  "DEBUG_SPEC_SOURCE",
   "PUBLISH",
   "AI_PROVIDER",
   "AI_MODEL",
