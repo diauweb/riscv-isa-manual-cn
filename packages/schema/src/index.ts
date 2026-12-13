@@ -1,5 +1,10 @@
 import { z } from "zod";
 
+export const Hex64Schema = z
+  .string()
+  .regex(/^[0-9a-f]{64}$/, "Expected 64-char lowercase hex string");
+export type Hex64 = z.infer<typeof Hex64Schema>;
+
 export const Hex32Schema = z
   .string()
   .regex(/^[0-9a-f]{32}$/, "Expected 32-char lowercase hex string");
@@ -923,3 +928,90 @@ export const ToolsNormativeSchema = z
   })
   .strict();
 export type ToolsNormative = z.infer<typeof ToolsNormativeSchema>;
+
+// ===========================================================================
+// Data-Repository Structured-Data Tools Snapshots (`<dataDir>/tools/{udb,debug,meta}.json`)
+// ===========================================================================
+
+export const DataRepoUdbInstSchema = ToolsCatalogInstSchema.omit({
+  manual_anchor: true,
+}).strict();
+export type DataRepoUdbInst = z.infer<typeof DataRepoUdbInstSchema>;
+
+export const DataRepoCsrSchema = ToolsCatalogCsrSchema.omit({
+  manual_anchor: true,
+}).strict();
+export type DataRepoCsr = z.infer<typeof DataRepoCsrSchema>;
+
+export const DataRepoUdbExtSchema = ToolsCatalogExtSchema.omit({
+  manual_anchor: true,
+}).strict();
+export type DataRepoUdbExt = z.infer<typeof DataRepoUdbExtSchema>;
+
+export const DataRepoUdbProfileSchema = ToolsCatalogProfileSchema.omit({
+  manual_anchor: true,
+}).strict();
+export type DataRepoUdbProfile = z.infer<typeof DataRepoUdbProfileSchema>;
+
+export const DataRepoUdbParamSchema = ToolsParamSchema.omit({
+  manual_anchor: true,
+}).strict();
+export type DataRepoUdbParam = z.infer<typeof DataRepoUdbParamSchema>;
+
+export const DataRepoUdbSnapshotSchema = z
+  .object({
+    version: z.literal(1),
+    instructions: z.array(DataRepoUdbInstSchema),
+    inst_details: z.record(z.string(), ToolsInstDetailSchema),
+    csrs: z.array(DataRepoCsrSchema),
+    csr_details: z.record(z.string(), ToolsCsrDetailSchema),
+    extensions: z.array(DataRepoUdbExtSchema),
+    profiles: z.array(DataRepoUdbProfileSchema),
+    trap_causes: z.array(ToolsTrapCauseSchema),
+    params: z.array(DataRepoUdbParamSchema),
+  })
+  .strict();
+export type DataRepoUdbSnapshot = z.infer<typeof DataRepoUdbSnapshotSchema>;
+
+export const DataRepoDebugSnapshotSchema = z
+  .object({
+    version: z.literal(1),
+    csrs: z.array(DataRepoCsrSchema),
+    csr_details: z.record(z.string(), ToolsCsrDetailSchema),
+  })
+  .strict();
+export type DataRepoDebugSnapshot = z.infer<typeof DataRepoDebugSnapshotSchema>;
+
+export const DataRepoToolsUdbMetaSchema = z
+  .object({
+    ref: z.string().min(1),
+    source: z.string().min(1),
+    release_tag: z.string().min(1).optional(),
+    asset_digest: z.string().min(1).optional(),
+    etag: z.string().min(1).optional(),
+    content_sha256: Hex64Schema,
+  })
+  .strict();
+export type DataRepoToolsUdbMeta = z.infer<typeof DataRepoToolsUdbMetaSchema>;
+
+export const DataRepoToolsDebugMetaSchema = z
+  .object({
+    ref: z.string().min(1),
+    source: z.string().min(1),
+    core_etag: z.string().min(1).optional(),
+    dm_etag: z.string().min(1).optional(),
+    content_sha256: Hex64Schema,
+  })
+  .strict();
+export type DataRepoToolsDebugMeta = z.infer<typeof DataRepoToolsDebugMetaSchema>;
+
+export const DataRepoToolsMetaSchema = z
+  .object({
+    version: z.literal(1),
+    source_mode: ToolsSourceModeSchema,
+    license_note: z.string().min(1),
+    udb: DataRepoToolsUdbMetaSchema,
+    debug_spec: DataRepoToolsDebugMetaSchema,
+  })
+  .strict();
+export type DataRepoToolsMeta = z.infer<typeof DataRepoToolsMetaSchema>;

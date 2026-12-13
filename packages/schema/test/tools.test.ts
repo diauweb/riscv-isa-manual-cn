@@ -1,10 +1,16 @@
 import { describe, expect, test } from "bun:test";
 import {
+  DataRepoDebugSnapshotSchema,
+  DataRepoToolsMetaSchema,
+  DataRepoUdbSnapshotSchema,
   ToolsCatalogSchema,
   ToolsCsrsSchema,
   ToolsInstDetailsSchema,
   ToolsNormativeSchema,
   ToolsRequirementExprSchema,
+  type DataRepoDebugSnapshot,
+  type DataRepoToolsMeta,
+  type DataRepoUdbSnapshot,
   type ToolsCatalog,
   type ToolsCsrs,
   type ToolsInstDetails,
@@ -300,5 +306,226 @@ describe("Tools artifact schemas", () => {
       ],
     };
     expect(ToolsNormativeSchema.parse(normative)).toEqual(normative);
+  });
+});
+
+const SHA256_A = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+const SHA256_B = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+
+describe("Data-repo tools snapshot schemas", () => {
+  test("DataRepoUdbSnapshotSchema parses anchor-free UDB snapshot and rejects manual_anchor or timestamps", () => {
+    const snap: DataRepoUdbSnapshot = {
+      version: 1,
+      instructions: [
+        {
+          id: "addi",
+          name: "addi",
+          long_name: "Add Immediate",
+          exts: ["I"],
+          defined_by: { kind: "ext", name: "I" },
+          length: 32,
+          pattern: "-----------------000-----0010011",
+          match: 0x00000013,
+          mask: 0x0000707f,
+          assembly: "xd, xs1, imm",
+          variables: ["imm", "xs1", "xd"],
+        },
+      ],
+      inst_details: {
+        addi: {
+          id: "addi",
+          name: "addi",
+          variables: [
+            { name: "imm", location: "31-20", sign_extend: true },
+            { name: "xs1", location: "19-15" },
+            { name: "xd", location: "11-7" },
+          ],
+          description: "Add immediate.",
+          operation: "X[xd] = X[xs1] + $signed(imm);",
+        },
+      },
+      csrs: [
+        {
+          id: "mstatus",
+          name: "mstatus",
+          long_name: "Machine Status",
+          address: 0x300,
+          address_hex: "0x300",
+          kind: "csr",
+          priv_mode: "M",
+          length: "MXLEN",
+          writable: true,
+          exts: ["Sm"],
+          field_count: 1,
+        },
+      ],
+      csr_details: {
+        mstatus: {
+          id: "mstatus",
+          name: "mstatus",
+          description: "Machine status register.",
+          fields: [{ name: "MIE", location_rv32: "3", location_rv64: "3", type: "RW" }],
+        },
+      },
+      extensions: [
+        {
+          name: "I",
+          long_name: "Base Integer Instruction Set",
+          type: "unprivileged",
+          description: "Base integer ISA.",
+          state: "ratified",
+          version: "2.1",
+          versions: [{ version: "2.1", state: "ratified" }],
+          implies: [],
+          conflicts: ["E"],
+        },
+      ],
+      profiles: [
+        {
+          name: "RVA23U64",
+          long_name: "RVA23U64 Profile",
+          release: "RVA23",
+          base: 64,
+          mode: "U",
+          extensions: [{ name: "I", presence: "mandatory", version: "2.1" }],
+        },
+      ],
+      trap_causes: [
+        {
+          code: 2,
+          interrupt: false,
+          name: "illegal_instruction",
+          label_en: "Illegal instruction",
+          label_zh: "非法指令",
+          exts: ["Sm"],
+        },
+      ],
+      params: [
+        {
+          name: "CACHE_BLOCK_SIZE",
+          long_name: "Cache Block Size",
+          description: "Cache block size in bytes.",
+          exts: ["Zicbom"],
+          schema_type: "integer",
+          schema_summary: "integer (enum: 64, 128)",
+        },
+      ],
+    };
+
+    expect(DataRepoUdbSnapshotSchema.parse(snap)).toEqual(snap);
+
+    // Rejects snapshot-dependent manual_anchor inside data-repo udb.json
+    expect(() =>
+      DataRepoUdbSnapshotSchema.parse({
+        ...snap,
+        instructions: [
+          {
+            ...snap.instructions[0],
+            manual_anchor: { volume_id: "unpriv", chapter_id: "rv32", anchor_id: "insns-addi" },
+          },
+        ],
+      }),
+    ).toThrow();
+
+    // Rejects wall-clock synced_at field
+    expect(() =>
+      DataRepoUdbSnapshotSchema.parse({
+        ...snap,
+        synced_at: "2026-01-01T00:00:00Z",
+      }),
+    ).toThrow();
+  });
+
+  test("DataRepoDebugSnapshotSchema parses debug CSRs/DM registers and rejects manual_anchor", () => {
+    const debugSnap: DataRepoDebugSnapshot = {
+      version: 1,
+      csrs: [
+        {
+          id: "dcsr",
+          name: "dcsr",
+          long_name: "Debug Control and Status",
+          address: 0x7b0,
+          address_hex: "0x7b0",
+          kind: "debug_core",
+          priv_mode: "D",
+          length: 32,
+          writable: true,
+          exts: ["Sdext"],
+          field_count: 1,
+        },
+      ],
+      csr_details: {
+        dcsr: {
+          id: "dcsr",
+          name: "dcsr",
+          description: "Controls debug mode.",
+          fields: [
+            {
+              name: "cause",
+              location_rv32: "8-6",
+              location_rv64: "8-6",
+              type: "RO",
+              values: [{ value: "1", name: "ebreak" }],
+            },
+          ],
+        },
+      },
+    };
+
+    expect(DataRepoDebugSnapshotSchema.parse(debugSnap)).toEqual(debugSnap);
+    expect(() =>
+      DataRepoDebugSnapshotSchema.parse({
+        ...debugSnap,
+        csrs: [
+          {
+            ...debugSnap.csrs[0],
+            manual_anchor: { volume_id: "debug", chapter_id: "core", anchor_id: "csr-dcsr" },
+          },
+        ],
+      }),
+    ).toThrow();
+  });
+
+  test("DataRepoToolsMetaSchema validates noise-free metadata and rejects synced_at or invalid sha256", () => {
+    const meta: DataRepoToolsMeta = {
+      version: 1,
+      source_mode: "live",
+      license_note:
+        "Derived from riscv/riscv-unified-db (Apache-2.0 / CC-BY-4.0) and riscv/riscv-debug-spec (CC-BY-4.0).",
+      udb: {
+        ref: "v0.1.0a0",
+        source:
+          "https://github.com/riscv/riscv-unified-db/releases/download/v0.1.0a0/resolved_spec-0.1.0a0.tar.gz",
+        release_tag: "v0.1.0a0",
+        asset_digest: `sha256:${SHA256_A}`,
+        etag: '"etag-udb-1"',
+        content_sha256: SHA256_A,
+      },
+      debug_spec: {
+        ref: "main",
+        source: "https://raw.githubusercontent.com/riscv/riscv-debug-spec/main/xml",
+        core_etag: '"etag-core-1"',
+        dm_etag: '"etag-dm-1"',
+        content_sha256: SHA256_B,
+      },
+    };
+
+    expect(DataRepoToolsMetaSchema.parse(meta)).toEqual(meta);
+
+    // Rejects wall-clock synced_at timestamp
+    expect(() =>
+      DataRepoToolsMetaSchema.parse({
+        ...meta,
+        synced_at: "2026-01-01T00:00:00.000Z",
+      }),
+    ).toThrow();
+
+    // Rejects non-64-hex content_sha256
+    expect(() =>
+      DataRepoToolsMetaSchema.parse({
+        ...meta,
+        udb: { ...meta.udb, content_sha256: "short" },
+      }),
+    ).toThrow();
   });
 });
