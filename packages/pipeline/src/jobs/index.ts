@@ -7,6 +7,7 @@ import { CONFIG_ENV_KEYS } from "../env-keys.ts";
 import { defaultLog, error, info, step, success, type Logger } from "../log.ts";
 import { runGit } from "../git.ts";
 import { runSync, type RunSyncResult } from "../sync/index.ts";
+import { syncToolsDataRepo } from "../tools/index.ts";
 import { validateDataRepo, type ValidateDataResult } from "../validate/index.ts";
 import { ensureData, ensureUpstream, publishData, resetData, type PublishResult } from "../workspace/index.ts";
 
@@ -82,12 +83,16 @@ export async function runWorkspace(
   return { upstream };
 }
 
+export interface RunSyncStepResult extends RunSyncResult {
+  toolsUpdated?: boolean;
+}
+
 export async function runSyncStep(
   cfg: AppConfig,
   upstream: string,
   log?: Logger,
-): Promise<RunSyncResult> {
-  return runSync({
+): Promise<RunSyncStepResult> {
+  const syncResult = await runSync({
     upstreamUrlOrPath: upstream,
     dataDir: cfg.dataDir,
     maxMinutes: cfg.syncMaxMinutes,
@@ -105,6 +110,16 @@ export async function runSyncStep(
     jobs: cfg.jobs,
     ...(log ? { log } : {}),
   });
+  const toolsResult = await syncToolsDataRepo({
+    dataDir: cfg.dataDir,
+    workDir: cfg.workDir,
+    udbSource: cfg.udbSource,
+    debugSpecSource: cfg.debugSpecSource,
+    commitChanges: cfg.syncCommit,
+    skipCi: syncResult.hasRemaining,
+    ...(log ? { log } : {}),
+  });
+  return toolsResult.updated ? { ...syncResult, toolsUpdated: true } : syncResult;
 }
 
 export async function runValidateStep(cfg: AppConfig, log: Logger = defaultLog): Promise<ValidateDataResult> {
@@ -188,7 +203,7 @@ export async function runBuild(cfg: AppConfig, log: Logger = defaultLog): Promis
 // ---------------------------------------------------------------------------
 
 export interface SyncJobResult {
-  sync: RunSyncResult | null;
+  sync: RunSyncStepResult | null;
   validation: ValidateDataResult | null;
   publish: PublishResult | null;
 }
@@ -213,7 +228,7 @@ export async function runSyncJob(
       : "";
   const headBeforeSync = dataHead();
 
-  let syncResult: RunSyncResult | null = null;
+  let syncResult: RunSyncStepResult | null = null;
   let validation: ValidateDataResult | null = null;
   let failure: unknown = null;
 
@@ -241,7 +256,8 @@ export async function runSyncJob(
   const madeProgress =
     committedDuringSync ||
     (syncResult?.processedCommits ?? 0) > 0 ||
-    (syncResult?.translatedUnits ?? 0) > 0;
+    (syncResult?.translatedUnits ?? 0) > 0 ||
+    Boolean(syncResult?.toolsUpdated);
   // Emit before publishing so the workflow sees them even if the push fails.
   emitOutput("has_remaining", syncResult?.hasRemaining ? "true" : "false");
   emitOutput("made_progress", madeProgress ? "true" : "false");
@@ -268,6 +284,7 @@ export async function runSyncJob(
       "|---|---|",
       `| Processed commits | ${syncResult ? syncResult.processedCommits : committedDuringSync ? "partial (checkpointed)" : 0} |`,
       `| Translated units | ${syncResult ? syncResult.translatedUnits : committedDuringSync ? "partial (checkpointed)" : 0} |`,
+      `| Structured tools data | ${syncResult?.toolsUpdated ? "updated" : "unchanged"} |`,
       `| Validation | ${validation?.ok ? "passed" : "failed"} |`,
       `| Published | ${publish?.pushed ? `pushed (${publish.pending.length} commit(s))` : publish?.reason ?? "skipped"} |`,
       `| Remaining work | ${syncResult?.hasRemaining ? "yes" : "no"} |`,
@@ -352,14 +369,30 @@ async function runE2E(root: string, log: Logger): Promise<void> {
     SITE_OUT_DIR: join(tmp, "site"),
   };
   try {
+    const e2eDataDir = join(tmp, "work", "data");
     step("e2e: job:sync (fixture, mock)", log);
     if (spawnInherit(["bun", cli, "job", "sync", "--fail-fast"], root, env) !== 0) {
       throw new Error("e2e job:sync failed");
+    }
+    for (const toolsFile of ["meta.json", "udb.json", "debug.json"]) {
+      if (!existsSync(join(e2eDataDir, "tools", toolsFile))) {
+        throw new Error(`e2e: expected data-repo tools file missing: tools/${toolsFile}`);
+      }
+    }
+    const headAfterFirstSync = runGit(["rev-parse", "--verify", "HEAD"], e2eDataDir).stdout.trim();
+    if (!headAfterFirstSync) {
+      throw new Error("e2e: expected valid git HEAD in dataDir after initial job:sync");
     }
 
     step("e2e: job:sync again (must be an idempotent no-op)", log);
     if (spawnInherit(["bun", cli, "job", "sync", "--fail-fast"], root, env) !== 0) {
       throw new Error("e2e job:sync (rerun) failed");
+    }
+    const headAfterSecondSync = runGit(["rev-parse", "--verify", "HEAD"], e2eDataDir).stdout.trim();
+    if (headAfterSecondSync !== headAfterFirstSync) {
+      throw new Error(
+        `e2e: second job:sync was not idempotent (HEAD changed ${headAfterFirstSync} -> ${headAfterSecondSync})`,
+      );
     }
 
     step("e2e: job:deploy", log);

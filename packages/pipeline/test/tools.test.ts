@@ -1,8 +1,12 @@
+import { createHash } from "node:crypto";
 import { afterEach, describe, expect, it } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  DataRepoDebugSnapshotSchema,
+  DataRepoToolsMetaSchema,
+  DataRepoUdbSnapshotSchema,
   ToolsCatalogSchema,
   ToolsCsrsSchema,
   ToolsInstDetailsSchema,
@@ -13,19 +17,24 @@ import {
 import { buildSiteData } from "../src/build-site/index.ts";
 import {
   DEFAULT_DEBUG_SPEC_SOURCE,
+  DEFAULT_UDB_FALLBACK_URL,
   DEFAULT_UDB_SOURCE,
   MONOREPO_ROOT,
+  TOOLS_SOURCE_AUTO,
   TOOLS_SOURCE_FIXTURE,
   resolveAppConfig,
 } from "../src/config.ts";
 import { createFixtureUpstream } from "../src/dev/fixture.ts";
+import { runGitOrThrow } from "../src/git.ts";
 import { runBuildSiteStep, runSyncStep, runWorkspace } from "../src/jobs/index.ts";
 import { renderAdocFragment } from "../src/parser/index.ts";
 import {
+  UDB_RELEASES_API_URL,
   buildToolsData,
   combineRequirements,
   compileBitPattern,
   createAnchorMatcher,
+  discoverLatestUdbRelease,
   extractDirectImpliesAndConflicts,
   extractNormativeDefsFromUpstream,
   extractNormativeRules,
@@ -36,8 +45,13 @@ import {
   parseUdbResolvedSpec,
   resolveDebugSpecSource,
   resolveUdbSource,
+  syncToolsDataRepo,
 } from "../src/tools/index.ts";
+import { validateDataRepo } from "../src/validate/index.ts";
+import { ensureData } from "../src/workspace/index.ts";
 
+const originalFetch = globalThis.fetch;
+const originalGithubToken = process.env.GITHUB_TOKEN;
 const tempDirs: string[] = [];
 
 function makeTempDir(prefix: string): string {
@@ -47,6 +61,12 @@ function makeTempDir(prefix: string): string {
 }
 
 afterEach(() => {
+  globalThis.fetch = originalFetch;
+  if (originalGithubToken === undefined) {
+    delete process.env.GITHUB_TOKEN;
+  } else {
+    process.env.GITHUB_TOKEN = originalGithubToken;
+  }
   while (tempDirs.length > 0) {
     rmSync(tempDirs.pop()!, { recursive: true, force: true });
   }
@@ -648,8 +668,20 @@ describe("Fetcher caching & offline fallback + end-to-end buildToolsData", () =>
       {},
       { repoRoot: root, callerCwd: root, env: {}, applyToProcessEnv: false },
     );
-    expect(liveCfg.udbSource).toBe(DEFAULT_UDB_SOURCE);
+    expect(DEFAULT_UDB_SOURCE).toBe(TOOLS_SOURCE_AUTO);
+    expect(liveCfg.udbSource).toBe(TOOLS_SOURCE_AUTO);
     expect(liveCfg.debugSpecSource).toBe(DEFAULT_DEBUG_SPEC_SOURCE);
+
+    const explicitAutoCfg = resolveAppConfig(
+      {},
+      {
+        repoRoot: root,
+        callerCwd: root,
+        env: { UPSTREAM_REPO: "fixture", UDB_SOURCE: "AUTO" },
+        applyToProcessEnv: false,
+      },
+    );
+    expect(explicitAutoCfg.udbSource).toBe(TOOLS_SOURCE_AUTO);
 
     const customCfg = resolveAppConfig(
       {},
@@ -770,4 +802,583 @@ describe("Fetcher caching & offline fallback + end-to-end buildToolsData", () =>
     expect(mergedCsrs.csrs.dcsr.fields[0].values?.[0]?.name).toBe("ebreak");
     expect(mergedCatalog.csrs.some((c) => c.name === "dmcontrol" && c.kind === "debug_dm")).toBe(true);
   }, 30_000);
+});
+
+function createTestUdbTarball(options: { reorderKeys?: boolean; extraComment?: string } = {}): {
+  bytes: Uint8Array;
+  digest: string;
+} {
+  const srcDir = makeTempDir("udb-mock-tar-src-");
+  for (const sub of ["inst", "csr", "ext", "exception_code"]) {
+    mkdirSync(join(srcDir, sub), { recursive: true });
+  }
+
+  const comment = options.extraComment ? `# ${options.extraComment}\n` : "";
+  writeFileSync(
+    join(srcDir, "inst", "addi.yaml"),
+    options.reorderKeys
+      ? [
+          comment + 'operation(): "X[xd] = X[xs1] + $signed(imm);"',
+          "encoding:",
+          "  variables:",
+          "    - sign_extend: true",
+          '      location: "31-20"',
+          "      name: imm",
+          '    - location: "19-15"',
+          "      name: xs1",
+          '    - location: "11-7"',
+          "      name: xd",
+          '  match: "-----------------000-----0010011"',
+          "definedBy:",
+          "  extension:",
+          "    name: I",
+          "assembly: xd, xs1, imm",
+          "description: Adds sign-extended immediate to xs1.",
+          "long_name: Add Immediate",
+          "name: addi",
+          "kind: instruction",
+        ].join("\n")
+      : [
+          "kind: instruction",
+          "name: addi",
+          "long_name: Add Immediate",
+          "description: Adds sign-extended immediate to xs1.",
+          "assembly: xd, xs1, imm",
+          "definedBy:",
+          "  extension:",
+          "    name: I",
+          "encoding:",
+          '  match: "-----------------000-----0010011"',
+          "  variables:",
+          "    - name: imm",
+          '      location: "31-20"',
+          "      sign_extend: true",
+          "    - name: xs1",
+          '      location: "19-15"',
+          "    - name: xd",
+          '      location: "11-7"',
+          'operation(): "X[xd] = X[xs1] + $signed(imm);"',
+        ].join("\n"),
+    "utf8",
+  );
+
+  writeFileSync(
+    join(srcDir, "csr", "mstatus.yaml"),
+    options.reorderKeys
+      ? [
+          comment + "fields:",
+          "  MIE:",
+          "    type: RW",
+          "    location: 3",
+          "  MPIE:",
+          "    type: RW",
+          "    location: 7",
+          "description: Machine status register.",
+          "definedBy:",
+          "  extension:",
+          "    name: Sm",
+          "length: MXLEN",
+          "priv_mode: M",
+          "address: 768",
+          "long_name: Machine Status Register",
+          "name: mstatus",
+          "kind: csr",
+        ].join("\n")
+      : [
+          "kind: csr",
+          "name: mstatus",
+          "long_name: Machine Status Register",
+          "address: 768",
+          "priv_mode: M",
+          "length: MXLEN",
+          "definedBy:",
+          "  extension:",
+          "    name: Sm",
+          "description: Machine status register.",
+          "fields:",
+          "  MPIE:",
+          "    location: 7",
+          "    type: RW",
+          "  MIE:",
+          "    location: 3",
+          "    type: RW",
+        ].join("\n"),
+    "utf8",
+  );
+
+  writeFileSync(
+    join(srcDir, "ext", "I.yaml"),
+    [
+      "kind: extension",
+      "name: I",
+      "long_name: Base Integer Instruction Set",
+      "type: unprivileged",
+      "description: Base integer ISA.",
+      "versions:",
+      '  - version: "2.1"',
+      "    state: ratified",
+    ].join("\n"),
+    "utf8",
+  );
+
+  writeFileSync(
+    join(srcDir, "exception_code", "illegal_instruction.yaml"),
+    [
+      "kind: exception_code",
+      "name: illegal_instruction",
+      "display_name: Illegal instruction",
+      "num: 2",
+      "definedBy:",
+      "  extension:",
+      "    name: Sm",
+    ].join("\n"),
+    "utf8",
+  );
+
+  const outTar = join(makeTempDir("udb-mock-tar-out-"), "resolved_spec.tar.gz");
+  const tarRes = Bun.spawnSync(["tar", "-czf", outTar, "-C", srcDir, "."], {
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  expect(tarRes.exitCode).toBe(0);
+  const bytes = new Uint8Array(readFileSync(outTar));
+  const digest = `sha256:${createHash("sha256").update(bytes).digest("hex")}`;
+  return { bytes, digest };
+}
+
+describe("Data-repo tools sync, conditional ETag/digest fast-skip, validation, and offline build", () => {
+  it("discovers newest UDB release (including prereleases) via GitHub API and falls back on rate-limit", async () => {
+    let seenHeaders: Headers | null = null;
+    process.env.GITHUB_TOKEN = "ghp_test_token_123";
+
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      expect(url).toBe(UDB_RELEASES_API_URL);
+      seenHeaders = new Headers(init?.headers);
+      return new Response(
+        JSON.stringify([
+          {
+            tag_name: "v0.3.0-draft",
+            draft: true,
+            prerelease: true,
+            assets: [
+              {
+                name: "resolved_spec-0.3.0-draft.tar.gz",
+                browser_download_url: "https://example.test/draft.tar.gz",
+              },
+            ],
+          },
+          {
+            tag_name: "v0.2.0-alpha1",
+            draft: false,
+            prerelease: true,
+            assets: [
+              { name: "notes.txt", browser_download_url: "https://example.test/notes.txt" },
+              {
+                name: "resolved_spec-0.2.0-alpha1.tar.gz",
+                browser_download_url:
+                  "https://github.com/riscv/riscv-unified-db/releases/download/v0.2.0-alpha1/resolved_spec-0.2.0-alpha1.tar.gz",
+                digest: "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+              },
+            ],
+          },
+        ]),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }) as typeof fetch;
+
+    const discovered = await discoverLatestUdbRelease();
+    expect(discovered).toEqual({
+      releaseTag: "v0.2.0-alpha1",
+      downloadUrl:
+        "https://github.com/riscv/riscv-unified-db/releases/download/v0.2.0-alpha1/resolved_spec-0.2.0-alpha1.tar.gz",
+      assetDigest: "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    });
+    expect(seenHeaders!.get("accept")).toBe("application/vnd.github+json");
+    expect(seenHeaders!.get("user-agent")).toBe("riscv-isa-manual-cn");
+    expect(seenHeaders!.get("authorization")).toBe("Bearer ghp_test_token_123");
+
+    // Rate-limited GitHub API falls back cleanly to DEFAULT_UDB_FALLBACK_URL
+    const tar1 = createTestUdbTarball();
+    const requestedUrls: string[] = [];
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      requestedUrls.push(url);
+      if (url === UDB_RELEASES_API_URL) {
+        return new Response("API rate limit exceeded", { status: 403, statusText: "Forbidden" });
+      }
+      if (url === DEFAULT_UDB_FALLBACK_URL) {
+        return new Response(tar1.bytes, { status: 200, headers: { ETag: '"fallback-etag"' } });
+      }
+      if (url.endsWith("/core_registers.xml")) {
+        return new Response('<registers><register name="Debug PC" short="dpc" address="0x7b1"><field name="dpc" bits="DXLEN-1:0" access="R/W" /></register></registers>', {
+          status: 200,
+          headers: { ETag: '"core-fallback"' },
+        });
+      }
+      if (url.endsWith("/dm_registers.xml")) {
+        return new Response('<registers><register name="DM Control" short="dmcontrol" address="0x10"><field name="dmactive" bits="0" access="R/W" /></register></registers>', {
+          status: 200,
+          headers: { ETag: '"dm-fallback"' },
+        });
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    }) as typeof fetch;
+
+    const fallbackDataDir = makeTempDir("tools-fallback-data-");
+    const fallbackWorkDir = makeTempDir("tools-fallback-work-");
+    const fallbackSync = await syncToolsDataRepo({
+      dataDir: fallbackDataDir,
+      workDir: fallbackWorkDir,
+      udbSource: "auto",
+      debugSpecSource: DEFAULT_DEBUG_SPEC_SOURCE,
+      commitChanges: false,
+      log: () => {},
+    });
+    expect(fallbackSync.updated).toBe(true);
+    expect(fallbackSync.udbRef).toBe("v0.1.0a0");
+    expect(requestedUrls).toContain(UDB_RELEASES_API_URL);
+    expect(requestedUrls).toContain(DEFAULT_UDB_FALLBACK_URL);
+  });
+
+  it("syncs live tools to <dataDir>/tools/, fast-skips via asset_digest/304, stays noise-free on re-tarred YAML, preserves on transient offline errors, validates hashes, and builds site offline", async () => {
+    const work = makeTempDir("tools-sync-work-");
+    const cfg = resolveAppConfig(
+      {},
+      {
+        repoRoot: MONOREPO_ROOT,
+        callerCwd: MONOREPO_ROOT,
+        env: {
+          DATA_REMOTE: "template",
+          WORK_DIR: work,
+        },
+        applyToProcessEnv: false,
+        ignoreDotEnvFiles: true,
+      },
+    );
+    ensureData(cfg, () => {});
+
+    // Create an unrelated untracked file in dataDir to verify syncToolsDataRepo ONLY stages `tools/`
+    writeFileSync(join(cfg.dataDir, "UNRELATED.tmp"), "do not stage me\n", "utf8");
+
+    const releaseUrl =
+      "https://github.com/riscv/riscv-unified-db/releases/download/v0.2.0-rc1/resolved_spec-0.2.0-rc1.tar.gz";
+    const debugBaseUrl = "https://raw.githubusercontent.com/riscv/riscv-debug-spec/main/xml";
+    const coreXml =
+      '<registers><register name="Debug Control and Status" short="dcsr" address="0x7b0"><field name="cause" bits="8:6" access="R"><value v="1" name="ebreak">ebreak</value></field></register></registers>';
+    const dmXml =
+      '<registers><register name="DM Control" short="dmcontrol" address="0x10"><field name="dmactive" bits="0" access="R/W" reset="0">active</field></register></registers>';
+
+    const tarA = createTestUdbTarball({ reorderKeys: false });
+
+    // 1. Initial live sync (with skipCi: true checkpoint commit message)
+    const callsPhase1: string[] = [];
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      callsPhase1.push(url);
+      if (url === UDB_RELEASES_API_URL) {
+        return new Response(
+          JSON.stringify([
+            {
+              tag_name: "v0.2.0-rc1",
+              prerelease: true,
+              assets: [
+                {
+                  name: "resolved_spec-0.2.0-rc1.tar.gz",
+                  browser_download_url: releaseUrl,
+                  digest: tarA.digest,
+                },
+              ],
+            },
+          ]),
+          { status: 200 },
+        );
+      }
+      if (url === releaseUrl) {
+        return new Response(tarA.bytes, { status: 200, headers: { ETag: '"udb-etag-1"' } });
+      }
+      if (url === `${debugBaseUrl}/core_registers.xml`) {
+        return new Response(coreXml, { status: 200, headers: { ETag: '"core-etag-1"' } });
+      }
+      if (url === `${debugBaseUrl}/dm_registers.xml`) {
+        return new Response(dmXml, { status: 200, headers: { ETag: '"dm-etag-1"' } });
+      }
+      throw new Error(`Unexpected fetch URL in phase 1: ${url}`);
+    }) as typeof fetch;
+
+    const firstSync = await syncToolsDataRepo({
+      dataDir: cfg.dataDir,
+      workDir: work,
+      udbSource: "auto",
+      debugSpecSource: debugBaseUrl,
+      commitChanges: true,
+      skipCi: true,
+      log: () => {},
+    });
+    expect(firstSync).toEqual({
+      updated: true,
+      committed: true,
+      sourceMode: "live",
+      udbRef: "v0.2.0-rc1",
+      debugSpecRef: "main",
+    });
+
+    const head1 = runGitOrThrow(["rev-parse", "HEAD"], cfg.dataDir).trim();
+    const msg1 = runGitOrThrow(["log", "-1", "--format=%s"], cfg.dataDir).trim();
+    expect(msg1).toBe("chore(tools): checkpoint structured ISA data (v0.2.0-rc1) [skip ci]");
+    // UNRELATED.tmp was NOT committed
+    const committedFiles1 = runGitOrThrow(["show", "--name-only", "--format=", "HEAD"], cfg.dataDir)
+      .trim()
+      .split("\n")
+      .sort();
+    expect(committedFiles1).toEqual(["tools/debug.json", "tools/meta.json", "tools/udb.json"]);
+
+    // Verify noise-free schemas & no timestamps in any file
+    const metaPath = join(cfg.dataDir, "tools", "meta.json");
+    const udbPath = join(cfg.dataDir, "tools", "udb.json");
+    const debugPath = join(cfg.dataDir, "tools", "debug.json");
+    const metaRaw1 = readFileSync(metaPath, "utf8");
+    const udbRaw1 = readFileSync(udbPath, "utf8");
+    const debugRaw1 = readFileSync(debugPath, "utf8");
+    expect(metaRaw1).not.toContain("synced_at");
+    expect(metaRaw1).not.toContain("generated_at");
+    const parsedMeta1 = DataRepoToolsMetaSchema.parse(JSON.parse(metaRaw1));
+    DataRepoUdbSnapshotSchema.parse(JSON.parse(udbRaw1));
+    DataRepoDebugSnapshotSchema.parse(JSON.parse(debugRaw1));
+    expect(parsedMeta1.udb.release_tag).toBe("v0.2.0-rc1");
+    expect(parsedMeta1.udb.asset_digest).toBe(tarA.digest);
+    expect(parsedMeta1.udb.etag).toBe('"udb-etag-1"');
+    expect(parsedMeta1.debug_spec.core_etag).toBe('"core-etag-1"');
+    expect(parsedMeta1.debug_spec.dm_etag).toBe('"dm-etag-1"');
+
+    // 2. Fast-skip via asset_digest + 304 Not Modified (tarball URL is NOT even fetched!)
+    const callsPhase2: Array<{ url: string; ifNoneMatch: string | null }> = [];
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const headers = new Headers(init?.headers);
+      callsPhase2.push({ url, ifNoneMatch: headers.get("if-none-match") });
+      if (url === UDB_RELEASES_API_URL) {
+        return new Response(
+          JSON.stringify([
+            {
+              tag_name: "v0.2.0-rc1",
+              prerelease: true,
+              assets: [
+                {
+                  name: "resolved_spec-0.2.0-rc1.tar.gz",
+                  browser_download_url: releaseUrl,
+                  digest: tarA.digest,
+                },
+              ],
+            },
+          ]),
+          { status: 200 },
+        );
+      }
+      if (url === `${debugBaseUrl}/core_registers.xml`) {
+        expect(headers.get("if-none-match")).toBe('"core-etag-1"');
+        return new Response(null, { status: 304 });
+      }
+      if (url === `${debugBaseUrl}/dm_registers.xml`) {
+        expect(headers.get("if-none-match")).toBe('"dm-etag-1"');
+        return new Response(null, { status: 304 });
+      }
+      throw new Error(`Tarball should have been skipped by asset_digest, but fetched: ${url}`);
+    }) as typeof fetch;
+
+    const secondSync = await syncToolsDataRepo({
+      dataDir: cfg.dataDir,
+      workDir: work,
+      udbSource: "auto",
+      debugSpecSource: debugBaseUrl,
+      commitChanges: true,
+      log: () => {},
+    });
+    expect(secondSync.updated).toBe(false);
+    expect(secondSync.committed).toBe(false);
+    expect(callsPhase2.some((c) => c.url === releaseUrl)).toBe(false);
+    expect(runGitOrThrow(["rev-parse", "HEAD"], cfg.dataDir).trim()).toBe(head1);
+
+    // 2b. Fast-skip via explicit UDB URL 304 Not Modified (when no GitHub API asset_digest is available)
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const headers = new Headers(init?.headers);
+      if (url === releaseUrl) {
+        expect(headers.get("if-none-match")).toBe('"udb-etag-1"');
+        return new Response(null, { status: 304 });
+      }
+      if (url === `${debugBaseUrl}/core_registers.xml` || url === `${debugBaseUrl}/dm_registers.xml`) {
+        return new Response(null, { status: 304 });
+      }
+      throw new Error(`Unexpected URL in 304 check: ${url}`);
+    }) as typeof fetch;
+
+    const etag304Sync = await syncToolsDataRepo({
+      dataDir: cfg.dataDir,
+      workDir: work,
+      udbSource: releaseUrl,
+      debugSpecSource: debugBaseUrl,
+      commitChanges: true,
+      log: () => {},
+    });
+    expect(etag304Sync.updated).toBe(false);
+
+    // 3. CRITICAL NOISE-FREE RULE: Re-tarred YAML with different key order, comments, mtime, new digest, and new ETag
+    const tarB = createTestUdbTarball({
+      reorderKeys: true,
+      extraComment: "overnight rebuild with different tar bytes and YAML key ordering",
+    });
+    expect(tarB.digest).not.toBe(tarA.digest);
+
+    const metaMtimeBefore = statSync(metaPath).mtimeMs;
+    let downloadedReTar = false;
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url === UDB_RELEASES_API_URL) {
+        return new Response(
+          JSON.stringify([
+            {
+              tag_name: "v0.2.0-rc2-retar",
+              prerelease: true,
+              assets: [
+                {
+                  name: "resolved_spec-0.2.0-rc2-retar.tar.gz",
+                  browser_download_url: releaseUrl,
+                  digest: tarB.digest,
+                },
+              ],
+            },
+          ]),
+          { status: 200 },
+        );
+      }
+      if (url === releaseUrl) {
+        downloadedReTar = true;
+        return new Response(tarB.bytes, { status: 200, headers: { ETag: '"udb-etag-2"' } });
+      }
+      if (url === `${debugBaseUrl}/core_registers.xml`) {
+        return new Response(coreXml, { status: 200, headers: { ETag: '"core-etag-2"' } });
+      }
+      if (url === `${debugBaseUrl}/dm_registers.xml`) {
+        return new Response(dmXml, { status: 200, headers: { ETag: '"dm-etag-2"' } });
+      }
+      throw new Error(`Unexpected URL in re-tar check: ${url}`);
+    }) as typeof fetch;
+
+    const retarSync = await syncToolsDataRepo({
+      dataDir: cfg.dataDir,
+      workDir: work,
+      udbSource: "auto",
+      debugSpecSource: debugBaseUrl,
+      commitChanges: true,
+      log: () => {},
+    });
+    expect(downloadedReTar).toBe(true);
+    expect(retarSync.updated).toBe(false);
+    expect(retarSync.committed).toBe(false);
+    expect(readFileSync(metaPath, "utf8")).toBe(metaRaw1);
+    expect(readFileSync(udbPath, "utf8")).toBe(udbRaw1);
+    expect(readFileSync(debugPath, "utf8")).toBe(debugRaw1);
+    expect(statSync(metaPath).mtimeMs).toBe(metaMtimeBefore);
+    expect(runGitOrThrow(["rev-parse", "HEAD"], cfg.dataDir).trim()).toBe(head1);
+
+    // 4. Transient network error preserves existing live <dataDir>/tools/* untouched (never overwrites with fixture)
+    globalThis.fetch = (async () => {
+      throw new Error("Simulated transient DNS/network outage");
+    }) as unknown as typeof fetch;
+
+    const offlineSync = await syncToolsDataRepo({
+      dataDir: cfg.dataDir,
+      workDir: makeTempDir("tools-empty-cache-"),
+      udbSource: "auto",
+      debugSpecSource: debugBaseUrl,
+      commitChanges: true,
+      log: () => {},
+    });
+    expect(offlineSync.updated).toBe(false);
+    expect(offlineSync.committed).toBe(false);
+    expect(offlineSync.sourceMode).toBe("live");
+    expect(offlineSync.udbRef).toBe("v0.2.0-rc1");
+    expect(readFileSync(metaPath, "utf8")).toBe(metaRaw1);
+    expect(readFileSync(udbPath, "utf8")).toBe(udbRaw1);
+
+    // 5. validateDataRepo validates tools/{meta,udb,debug}.json and catches tampered tools/udb.json
+    const validRes = await validateDataRepo(cfg.dataDir, { jobs: 1 });
+    expect(validRes.ok).toBe(true);
+    expect(validRes.errors).toEqual([]);
+
+    const tamperedUdb = udbRaw1.replace('"Add Immediate"', '"Tampered Instruction Name"');
+    expect(tamperedUdb).not.toBe(udbRaw1);
+    writeFileSync(udbPath, tamperedUdb, "utf8");
+    const invalidRes = await validateDataRepo(cfg.dataDir, { jobs: 1 });
+    expect(invalidRes.ok).toBe(false);
+    expect(invalidRes.errors.some((e) => e.includes("Tools content hash mismatch for tools/udb.json"))).toBe(
+      true,
+    );
+
+    // Restore valid udb.json and verify tampered debug.json is also caught
+    writeFileSync(udbPath, udbRaw1, "utf8");
+    writeFileSync(debugPath, debugRaw1.replace('"DM Control"', '"Tampered DM"'), "utf8");
+    const invalidDebugRes = await validateDataRepo(cfg.dataDir, { jobs: 1 });
+    expect(invalidDebugRes.ok).toBe(false);
+    expect(
+      invalidDebugRes.errors.some((e) => e.includes("Tools content hash mismatch for tools/debug.json")),
+    ).toBe(true);
+    writeFileSync(debugPath, debugRaw1, "utf8");
+
+    // 6. Offline buildToolsData reads directly from <dataDir>/tools/ with ZERO network calls and attaches manual anchors
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      throw new Error(`Forbidden network request during buildToolsData: ${String(input)}`);
+    }) as unknown as typeof fetch;
+
+    const siteOut = makeTempDir("tools-offline-site-");
+    const buildRes = await buildToolsData({
+      outDir: siteOut,
+      dataDir: cfg.dataDir,
+      udbSource: "auto",
+      debugSpecSource: debugBaseUrl,
+      anchors: {
+        "insns-addi": { volume_id: "unpriv", chapter_id: "rv32", anchor_id: "insns-addi" },
+        "sec:mstatus": { volume_id: "priv", chapter_id: "machine", anchor_id: "sec:mstatus" },
+        "csr-dcsr": { volume_id: "debug", chapter_id: "core", anchor_id: "csr-dcsr" },
+      },
+      defaultSnap: null,
+      unitMap: new Map(),
+      getRenderedHtml: (t, k) => renderAdocFragment(t, k),
+    });
+
+    expect(buildRes.sourceMode).toBe("live");
+    expect(buildRes.instructions).toBe(1);
+    expect(buildRes.csrs).toBe(1);
+    expect(buildRes.debugRegs).toBe(2);
+
+    const builtCatalog = ToolsCatalogSchema.parse(
+      JSON.parse(readFileSync(join(siteOut, "tools", "catalog.json"), "utf8")),
+    );
+    expect(builtCatalog.meta.source_mode).toBe("live");
+    expect(builtCatalog.meta.udb_ref).toBe("v0.2.0-rc1");
+    expect(builtCatalog.instructions[0].manual_anchor?.anchor_id).toBe("insns-addi");
+    expect(builtCatalog.csrs.find((c) => c.name === "mstatus")?.manual_anchor?.anchor_id).toBe(
+      "sec:mstatus",
+    );
+    expect(builtCatalog.csrs.find((c) => c.name === "dcsr")?.manual_anchor?.anchor_id).toBe(
+      "csr-dcsr",
+    );
+
+    // When <dataDir>/tools/ is absent and udbSource is "auto" / remote URL, buildToolsData STILL makes zero network calls
+    const unsyncedDataDir = makeTempDir("tools-unsynced-data-");
+    const unsyncedOut = makeTempDir("tools-unsynced-site-");
+    const fallbackBuildRes = await buildToolsData({
+      outDir: unsyncedOut,
+      dataDir: unsyncedDataDir,
+      udbSource: "auto",
+      debugSpecSource: debugBaseUrl,
+      anchors: {},
+      defaultSnap: null,
+      unitMap: new Map(),
+      getRenderedHtml: (t, k) => renderAdocFragment(t, k),
+    });
+    expect(fallbackBuildRes.sourceMode).toBe("fixture");
+    expect(fallbackBuildRes.instructions).toBeGreaterThanOrEqual(25);
+  });
 });

@@ -1,6 +1,9 @@
-import { mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
+  DataRepoDebugSnapshotSchema,
+  DataRepoToolsMetaSchema,
+  DataRepoUdbSnapshotSchema,
   ToolsCatalogSchema,
   ToolsCsrsSchema,
   ToolsInstDetailsSchema,
@@ -21,13 +24,14 @@ import { vlog } from "../log.ts";
 import type { HydratedSnapshot } from "../manifests/index.ts";
 import { createAnchorMatcher } from "./anchors.ts";
 import { parseDebugRegistersXml, type ParsedDebugRegisters } from "./debug-xml-parser.ts";
-import { resolveDebugSpecSource, resolveUdbSource } from "./fetch.ts";
+import { resolveLocalDebugSpecSource, resolveLocalUdbSource } from "./fetch.ts";
 import { buildFixtureDebugRegisters, buildFixtureUdbSpec } from "./fixture.ts";
 import { extractNormativeRules } from "./normative.ts";
-import { parseUdbResolvedSpec } from "./udb-parser.ts";
+import { parseUdbResolvedSpec, type ParsedUdbSpec } from "./udb-parser.ts";
 
 export interface BuildToolsDataOptions {
   outDir: string;
+  dataDir?: string;
   workDir?: string;
   udbSource?: string;
   debugSpecSource?: string;
@@ -110,41 +114,91 @@ function mergeDebugRegistersIntoCsrs(
 }
 
 /**
- * Generates static structured-data artifacts under `<outDir>/tools/`:
+ * Generates static structured-data artifacts under `<outDir>/tools/` (100% offline):
  * - `catalog.json` (`ToolsCatalog`)
  * - `inst-details.json` (`ToolsInstDetails`)
  * - `csrs.json` (`ToolsCsrs`)
  * - `normative.json` (`ToolsNormative`)
+ *
+ * Fast path loads pre-parsed `<dataDir>/tools/{meta,udb,debug}.json` directly when present;
+ * otherwise parses explicit local filesystem paths or falls back to deterministic fixture data
+ * without performing any HTTP requests.
  */
 export async function buildToolsData(options: BuildToolsDataOptions): Promise<BuildToolsDataResult> {
-  const cacheDir = join(options.workDir ?? join(options.outDir, "..", ".tools-cache"), "tools-cache");
-  const udbSourceStr = options.udbSource ?? TOOLS_SOURCE_FIXTURE;
-  const debugSourceStr = options.debugSpecSource ?? TOOLS_SOURCE_FIXTURE;
-
-  const [resolvedUdb, resolvedDebug] = await Promise.all([
-    resolveUdbSource(udbSourceStr, cacheDir),
-    resolveDebugSpecSource(debugSourceStr, cacheDir),
-  ]);
-
-  const udbSpec =
-    resolvedUdb.mode === "live" && resolvedUdb.specDir
-      ? parseUdbResolvedSpec(resolvedUdb.specDir)
-      : buildFixtureUdbSpec();
-
+  let udbSpec: ParsedUdbSpec;
   let debugRegs: ParsedDebugRegisters;
-  if (resolvedDebug.mode === "live" && (resolvedDebug.coreXml || resolvedDebug.dmXml)) {
-    const core = resolvedDebug.coreXml
-      ? parseDebugRegistersXml(resolvedDebug.coreXml, "debug_core")
-      : { csrs: [], csrDetails: {} };
-    const dm = resolvedDebug.dmXml
-      ? parseDebugRegistersXml(resolvedDebug.dmXml, "debug_dm")
-      : { csrs: [], csrDetails: {} };
-    debugRegs = {
-      csrs: [...core.csrs, ...dm.csrs],
-      csrDetails: { ...core.csrDetails, ...dm.csrDetails },
+  let sourceMode: ToolsSourceMode;
+  let udbRef: string;
+  let debugSpecRef: string;
+
+  const dataToolsDir = options.dataDir ? join(options.dataDir, "tools") : null;
+  const metaPath = dataToolsDir ? join(dataToolsDir, "meta.json") : null;
+  const udbPath = dataToolsDir ? join(dataToolsDir, "udb.json") : null;
+  const debugPath = dataToolsDir ? join(dataToolsDir, "debug.json") : null;
+
+  if (
+    metaPath &&
+    udbPath &&
+    debugPath &&
+    existsSync(metaPath) &&
+    existsSync(udbPath) &&
+    existsSync(debugPath)
+  ) {
+    const meta = DataRepoToolsMetaSchema.parse(JSON.parse(readFileSync(metaPath, "utf8")));
+    const udb = DataRepoUdbSnapshotSchema.parse(JSON.parse(readFileSync(udbPath, "utf8")));
+    const debug = DataRepoDebugSnapshotSchema.parse(JSON.parse(readFileSync(debugPath, "utf8")));
+    udbSpec = {
+      instructions: udb.instructions,
+      instDetails: udb.inst_details,
+      csrs: udb.csrs,
+      csrDetails: udb.csr_details,
+      extensions: udb.extensions,
+      profiles: udb.profiles,
+      trapCauses: udb.trap_causes,
+      params: udb.params,
     };
+    debugRegs = {
+      csrs: debug.csrs,
+      csrDetails: debug.csr_details,
+    };
+    sourceMode = meta.source_mode;
+    udbRef = meta.udb.ref;
+    debugSpecRef = meta.debug_spec.ref;
   } else {
-    debugRegs = buildFixtureDebugRegisters();
+    const cacheDir = join(
+      options.workDir ?? join(options.outDir, "..", ".tools-cache"),
+      "tools-cache",
+    );
+    const udbSourceStr = options.udbSource ?? TOOLS_SOURCE_FIXTURE;
+    const debugSourceStr = options.debugSpecSource ?? TOOLS_SOURCE_FIXTURE;
+
+    const resolvedUdb = resolveLocalUdbSource(udbSourceStr, cacheDir);
+    const resolvedDebug = resolveLocalDebugSpecSource(debugSourceStr);
+
+    udbSpec =
+      resolvedUdb.mode === "live" && resolvedUdb.specDir
+        ? parseUdbResolvedSpec(resolvedUdb.specDir)
+        : buildFixtureUdbSpec();
+
+    if (resolvedDebug.mode === "live" && (resolvedDebug.coreXml || resolvedDebug.dmXml)) {
+      const core = resolvedDebug.coreXml
+        ? parseDebugRegistersXml(resolvedDebug.coreXml, "debug_core")
+        : { csrs: [], csrDetails: {} };
+      const dm = resolvedDebug.dmXml
+        ? parseDebugRegistersXml(resolvedDebug.dmXml, "debug_dm")
+        : { csrs: [], csrDetails: {} };
+      debugRegs = {
+        csrs: [...core.csrs, ...dm.csrs],
+        csrDetails: { ...core.csrDetails, ...dm.csrDetails },
+      };
+    } else {
+      debugRegs = buildFixtureDebugRegisters();
+    }
+
+    sourceMode =
+      resolvedUdb.mode === "live" || resolvedDebug.mode === "live" ? "live" : "fixture";
+    udbRef = resolvedUdb.ref;
+    debugSpecRef = resolvedDebug.ref;
   }
 
   const { csrs: mergedCsrs, csrDetails: mergedCsrDetails } = mergeDebugRegistersIntoCsrs(
@@ -190,15 +244,13 @@ export async function buildToolsData(options: BuildToolsDataOptions): Promise<Bu
 
   const debugRegCount = csrs.filter((c) => c.kind !== "csr").length;
   const regularCsrCount = csrs.length - debugRegCount;
-  const sourceMode: ToolsSourceMode =
-    resolvedUdb.mode === "live" || resolvedDebug.mode === "live" ? "live" : "fixture";
 
   const catalog: ToolsCatalog = ToolsCatalogSchema.parse({
     meta: {
       generated_at: new Date().toISOString(),
       source_mode: sourceMode,
-      udb_ref: resolvedUdb.ref,
-      debug_spec_ref: resolvedDebug.ref,
+      udb_ref: udbRef,
+      debug_spec_ref: debugSpecRef,
       counts: {
         instructions: instructions.length,
         csrs: regularCsrCount,
@@ -257,7 +309,21 @@ export async function buildToolsData(options: BuildToolsDataOptions): Promise<Bu
 
 export { createAnchorMatcher } from "./anchors.ts";
 export { parseDebugRegistersXml } from "./debug-xml-parser.ts";
-export { resolveDebugSpecSource, resolveUdbSource } from "./fetch.ts";
+export {
+  UDB_RELEASES_API_URL,
+  discoverLatestUdbRelease,
+  readToolsFetchState,
+  resolveDebugSpecSource,
+  resolveLocalDebugSpecSource,
+  resolveLocalUdbSource,
+  resolveUdbSource,
+  syncFetchDebugSpec,
+  syncFetchUdb,
+  type DiscoveredUdbRelease,
+  type SyncDebugFetchResult,
+  type SyncUdbFetchResult,
+  type ToolsFetchCacheState,
+} from "./fetch.ts";
 export { buildFixtureDebugRegisters, buildFixtureUdbSpec } from "./fixture.ts";
 export { extractNormativeDefsFromUpstream, extractNormativeRules } from "./normative.ts";
 export {
@@ -267,5 +333,17 @@ export {
   extractSingleXlen,
   parseUdbRequirement,
 } from "./requirements.ts";
+export {
+  DATA_REPO_TOOLS_LICENSE_NOTE,
+  loadValidToolsDataRepoSnapshot,
+  normalizeDataRepoDebugSnapshot,
+  normalizeDataRepoUdbSnapshot,
+  serializeCanonicalToolsJson,
+  sha256HexString,
+  syncToolsDataRepo,
+  type LoadedToolsDataRepoSnapshot,
+  type SyncToolsDataRepoOptions,
+  type SyncToolsDataRepoResult,
+} from "./sync-repo.ts";
 export { resolveTrapCauseZh } from "./trap-causes.ts";
 export { compileBitPattern, parseUdbResolvedSpec } from "./udb-parser.ts";

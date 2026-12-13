@@ -160,7 +160,7 @@ export function parseDebugRegistersXml(
     fields.sort((a, b) => {
       const aMax = maxBitInLocation(a.location_rv64 ?? a.location_rv32 ?? "0");
       const bMax = maxBitInLocation(b.location_rv64 ?? b.location_rv32 ?? "0");
-      return bMax - aMax;
+      return bMax - aMax || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
     });
 
     const length: ToolsCsrLength = usesDxlen ? "DXLEN" : maxBitSeen >= 32 ? 64 : 32;

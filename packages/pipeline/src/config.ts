@@ -34,7 +34,12 @@ export const DATA_REMOTE_TEMPLATE = "template";
 /** Special `UDB_SOURCE` / `DEBUG_SPEC_SOURCE` value: use built-in deterministic offline fixture data. */
 export const TOOLS_SOURCE_FIXTURE = "fixture";
 
-export const DEFAULT_UDB_SOURCE =
+/** Special `UDB_SOURCE` value: automatically discover the newest GitHub release asset. */
+export const TOOLS_SOURCE_AUTO = "auto";
+
+export const DEFAULT_UDB_SOURCE = TOOLS_SOURCE_AUTO;
+
+export const DEFAULT_UDB_FALLBACK_URL =
   "https://github.com/riscv/riscv-unified-db/releases/download/v0.1.0a0/resolved_spec-0.1.0a0.tar.gz";
 
 export const DEFAULT_DEBUG_SPEC_SOURCE =
@@ -100,7 +105,7 @@ export interface AppConfig {
   dataRemote: string;
   siteOutDir: string;
   distDir: string;
-  /** RISC-V Unified DB `resolved_spec` source: URL, local `.tar.gz`/dir, or `fixture`. */
+  /** RISC-V Unified DB `resolved_spec` source: `auto`, URL, local `.tar.gz`/dir, or `fixture`. */
   udbSource: string;
   /** RISC-V Debug Spec XML source: base URL, local XML dir, or `fixture`. */
   debugSpecSource: string;
@@ -414,13 +419,17 @@ export function resolveAppConfig(
   );
   const distDir = resolvePathSetting(undefined, "DIST_DIR", "./packages/viewer/dist", loaded);
 
-  const resolveToolsSource = (envKey: string, defaultUrl: string): string => {
+  const resolveToolsSource = (envKey: string, defaultSource: string): string => {
     const raw = nonEmpty(env[envKey]);
     if (!raw) {
-      return upstreamKind === "fixture" ? TOOLS_SOURCE_FIXTURE : defaultUrl;
+      return upstreamKind === "fixture" ? TOOLS_SOURCE_FIXTURE : defaultSource;
     }
-    if (raw.toLowerCase() === TOOLS_SOURCE_FIXTURE) {
+    const lower = raw.toLowerCase();
+    if (lower === TOOLS_SOURCE_FIXTURE) {
       return TOOLS_SOURCE_FIXTURE;
+    }
+    if (lower === TOOLS_SOURCE_AUTO) {
+      return TOOLS_SOURCE_AUTO;
     }
     if (isRemoteGitOrHttpUrl(raw)) {
       return raw;

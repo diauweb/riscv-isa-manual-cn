@@ -1532,6 +1532,7 @@ export async function buildSiteData(options: BuildSiteOptions): Promise<BuildSit
 
   const tools = await buildToolsData({
     outDir: options.outDir,
+    dataDir: options.dataDir,
     workDir: options.workDir,
     udbSource: options.udbSource,
     debugSpecSource: options.debugSpecSource,

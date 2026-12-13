@@ -1,10 +1,15 @@
+import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { join, relative } from "node:path";
 import {
   ChapterManifestSchema,
+  DataRepoDebugSnapshotSchema,
+  DataRepoToolsMetaSchema,
+  DataRepoUdbSnapshotSchema,
   ManifestIndexSchema,
   SnapshotManifestSchema,
   blockEntryUnitId,
+  type DataRepoToolsMeta,
   type SnapshotManifest,
   type SnapshotSlotChange,
 } from "@riscv-cn/schema";
@@ -445,6 +450,70 @@ export async function validateDataRepo(
       for (const uid of refs) {
         if (!existingUnitIds.has(uid)) {
           errors.push(`Snapshot ${sha.slice(0, 10)} references missing unit ${uid}`);
+        }
+      }
+    }
+
+    // 8. Optional structured-data tools snapshot (<dataDir>/tools/{meta,udb,debug}.json)
+    const toolsDir = join(dataDir, "tools");
+    if (existsSync(toolsDir)) {
+      vlog(1, "validate: checking tools/{meta,udb,debug}.json");
+      const metaPath = join(toolsDir, "meta.json");
+      const udbPath = join(toolsDir, "udb.json");
+      const debugPath = join(toolsDir, "debug.json");
+
+      let parsedMeta: DataRepoToolsMeta | null = null;
+      if (!existsSync(metaPath)) {
+        errors.push("Missing tools/meta.json");
+      } else {
+        try {
+          parsedMeta = DataRepoToolsMetaSchema.parse(JSON.parse(readFileSync(metaPath, "utf8")));
+        } catch (err) {
+          errors.push(
+            `Invalid tools/meta.json: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+      }
+
+      if (!existsSync(udbPath)) {
+        errors.push("Missing tools/udb.json");
+      } else {
+        try {
+          const udbRaw = readFileSync(udbPath, "utf8");
+          DataRepoUdbSnapshotSchema.parse(JSON.parse(udbRaw));
+          if (parsedMeta) {
+            const actualSha = createHash("sha256").update(udbRaw, "utf8").digest("hex");
+            if (actualSha !== parsedMeta.udb.content_sha256) {
+              errors.push(
+                `Tools content hash mismatch for tools/udb.json: meta.udb.content_sha256 ${parsedMeta.udb.content_sha256} != computed ${actualSha}`,
+              );
+            }
+          }
+        } catch (err) {
+          errors.push(
+            `Invalid tools/udb.json: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+      }
+
+      if (!existsSync(debugPath)) {
+        errors.push("Missing tools/debug.json");
+      } else {
+        try {
+          const debugRaw = readFileSync(debugPath, "utf8");
+          DataRepoDebugSnapshotSchema.parse(JSON.parse(debugRaw));
+          if (parsedMeta) {
+            const actualSha = createHash("sha256").update(debugRaw, "utf8").digest("hex");
+            if (actualSha !== parsedMeta.debug_spec.content_sha256) {
+              errors.push(
+                `Tools content hash mismatch for tools/debug.json: meta.debug_spec.content_sha256 ${parsedMeta.debug_spec.content_sha256} != computed ${actualSha}`,
+              );
+            }
+          }
+        } catch (err) {
+          errors.push(
+            `Invalid tools/debug.json: ${err instanceof Error ? err.message : String(err)}`,
+          );
         }
       }
     }
