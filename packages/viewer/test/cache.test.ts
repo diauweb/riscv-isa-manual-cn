@@ -1,7 +1,19 @@
 import { afterEach, describe, expect, it } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { DEMO_SITE_INDEX } from "../src/demoData";
+import {
+  DEMO_SITE_INDEX,
+  DEMO_TOOLS_CATALOG,
+  DEMO_TOOLS_CSRS,
+  DEMO_TOOLS_INST_DETAILS,
+  DEMO_TOOLS_NORMATIVE,
+} from "../src/demoData";
+import {
+  ToolsCatalogSchema,
+  ToolsCsrsSchema,
+  ToolsInstDetailsSchema,
+  ToolsNormativeSchema,
+} from "@riscv-cn/schema";
 import { lookupAnchor, resetAnchorCacheForTest } from "../src/lib/anchors";
 import type { AnchorIndex, ChapterUnitPack, SearchEntry, SiteIndex, UnitMetaShard } from "../src/types";
 import {
@@ -9,6 +21,10 @@ import {
   fetchChapterUnitPack,
   fetchSearchIndex,
   fetchSiteIndex,
+  fetchToolsCatalog,
+  fetchToolsCsrs,
+  fetchToolsInstDetails,
+  fetchToolsNormative,
   fetchUnitMeta,
   resetDataClientCachesForTest,
   siteDataVersion,
@@ -225,6 +241,67 @@ describe("viewer dataClient browser & CDN cache handling", () => {
     expect(s1).toBe(s2);
     expect(packCalls).toBe(1);
     expect(searchCalls).toBe(1);
+  });
+
+  it("versions tools JSON endpoints, invalidates on deploy update, and validates demo fallbacks", async () => {
+    expect(() => ToolsCatalogSchema.parse(DEMO_TOOLS_CATALOG)).not.toThrow();
+    expect(() => ToolsInstDetailsSchema.parse(DEMO_TOOLS_INST_DETAILS)).not.toThrow();
+    expect(() => ToolsCsrsSchema.parse(DEMO_TOOLS_CSRS)).not.toThrow();
+    expect(() => ToolsNormativeSchema.parse(DEMO_TOOLS_NORMATIVE)).not.toThrow();
+
+    expect(await fetchToolsCatalog(true)).toBe(DEMO_TOOLS_CATALOG);
+    expect(await fetchToolsInstDetails(true)).toBe(DEMO_TOOLS_INST_DETAILS);
+    expect(await fetchToolsCsrs(true)).toBe(DEMO_TOOLS_CSRS);
+    expect(await fetchToolsNormative(true)).toBe(DEMO_TOOLS_NORMATIVE);
+
+    const idx1 = makeSiteIndex({ generated_at: "2026-11-18T12:00:00.000Z", default_tree_hash: "1111111111111111" });
+    const idx2 = makeSiteIndex({ generated_at: "2026-11-18T14:00:00.000Z", default_tree_hash: "2222222222222222" });
+    const ver1 = encodeURIComponent(siteDataVersion(idx1));
+    const ver2 = encodeURIComponent(siteDataVersion(idx2));
+    let currentIndex = idx1;
+    let udbRef = "ref-v1";
+    const urls: string[] = [];
+
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const url = String(input);
+      urls.push(url);
+      if (url.startsWith("./data/index.json")) {
+        return new Response(JSON.stringify(currentIndex), { status: 200 });
+      }
+      if (url.startsWith("./data/tools/catalog.json")) {
+        return new Response(
+          JSON.stringify({ ...DEMO_TOOLS_CATALOG, meta: { ...DEMO_TOOLS_CATALOG.meta, udb_ref: udbRef } }),
+          { status: 200 },
+        );
+      }
+      if (url.startsWith("./data/tools/inst-details.json")) {
+        return new Response(JSON.stringify(DEMO_TOOLS_INST_DETAILS), { status: 200 });
+      }
+      if (url.startsWith("./data/tools/csrs.json")) {
+        return new Response(JSON.stringify(DEMO_TOOLS_CSRS), { status: 200 });
+      }
+      if (url.startsWith("./data/tools/normative.json")) {
+        return new Response(JSON.stringify(DEMO_TOOLS_NORMATIVE), { status: 200 });
+      }
+      return new Response("Not Found", { status: 404 });
+    }) as typeof fetch;
+
+    await fetchSiteIndex();
+    expect((await fetchToolsCatalog(false)).meta.udb_ref).toBe("ref-v1");
+    await fetchToolsInstDetails(false);
+    await fetchToolsCsrs(false);
+    await fetchToolsNormative(false);
+
+    expect(urls).toContain(`./data/tools/catalog.json?v=${ver1}`);
+    expect(urls).toContain(`./data/tools/inst-details.json?v=${ver1}`);
+    expect(urls).toContain(`./data/tools/csrs.json?v=${ver1}`);
+    expect(urls).toContain(`./data/tools/normative.json?v=${ver1}`);
+
+    currentIndex = idx2;
+    udbRef = "ref-v2";
+    await fetchSiteIndex({ bustCache: true });
+    expect((await fetchToolsCatalog(false)).meta.udb_ref).toBe("ref-v2");
+    expect(urls).toContain(`./data/tools/catalog.json?v=${ver2}`);
   });
 });
 

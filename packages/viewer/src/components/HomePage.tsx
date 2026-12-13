@@ -1,5 +1,15 @@
 import React, { useState } from "react";
-import { ArrowRight, ChevronDown, GitCommitHorizontal, Tag } from "lucide-react";
+import {
+  ArrowRight,
+  Binary,
+  ChevronDown,
+  ClipboardCheck,
+  GitCommitHorizontal,
+  Layers,
+  SlidersHorizontal,
+  Tag,
+  Wrench,
+} from "lucide-react";
 import type { SiteIndex, SiteSnapshot, SiteVolume, VolumeId } from "../types";
 import type { ReadingLang } from "../lib/settings";
 import {
@@ -12,8 +22,40 @@ import {
   snapshotRef,
   VOLUME_NUMERAL,
 } from "../lib/snapshots";
-import { formatHash } from "../lib/route";
+import { formatHash, type ToolTab } from "../lib/route";
 import { cx } from "./ui";
+
+const HOME_TOOLS: Array<{
+  id: ToolTab;
+  title: string;
+  desc: string;
+  icon: React.ComponentType<{ className?: string }>;
+}> = [
+  {
+    id: "inst",
+    title: "指令编解码器",
+    desc: "机器码 ↔ 汇编解析、位域标尺与立即数拆解",
+    icon: Binary,
+  },
+  {
+    id: "csr",
+    title: "CSR & Debug 计算器",
+    desc: "RV32/RV64 寄存器位域编辑、C/汇编片段与异常码",
+    icon: SlidersHorizontal,
+  },
+  {
+    id: "isa",
+    title: "-march & Profile 矩阵",
+    desc: "扩展依赖校验、宏展开与 RVA/RVB Profile 对比",
+    icon: Layers,
+  },
+  {
+    id: "normative",
+    title: "规范条款与参数核查",
+    desc: "中英双语规范条款、实现参数清单与可导出核查表",
+    icon: ClipboardCheck,
+  },
+];
 
 interface HomePageProps {
   index: SiteIndex;
@@ -85,7 +127,51 @@ export const HomePage: React.FC<HomePageProps> = ({
               开始阅读 <ArrowRight className="h-4 w-4" />
             </a>
           )}
+          <a
+            href={formatHash({ page: "tools", tool: "inst", v: vParam })}
+            className="inline-flex min-h-10 items-center gap-2 rounded-lg border border-[var(--line)] bg-[var(--bg-elevated)] px-3.5 py-2.5 text-[14px] font-medium text-[var(--fg)] transition-colors hover:border-[var(--line-strong)] hover:bg-[var(--bg-subtle)]"
+          >
+            <Wrench className="h-4 w-4 text-[var(--fg-muted)]" />
+            交互工具箱
+          </a>
           <span className="text-[13px] text-[var(--fg-faint)]">{approvedPct}% 已审校</span>
+        </div>
+      </section>
+
+      {/* -------------------------------------------------------- tools */}
+      <section className="mb-8 sm:mb-10">
+        <div className="mb-3 flex items-baseline justify-between gap-2">
+          <h2 className="text-[14px] font-semibold tracking-tight text-[var(--fg-muted)]">
+            交互工具箱
+          </h2>
+          <a
+            href={formatHash({ page: "tools", tool: "inst", v: vParam })}
+            className="inline-flex items-center gap-1 text-[12.5px] text-[var(--accent-fg)] hover:underline"
+          >
+            全部工具 <ArrowRight className="h-3.5 w-3.5" />
+          </a>
+        </div>
+        <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
+          {HOME_TOOLS.map((t) => {
+            const Icon = t.icon;
+            return (
+              <a
+                key={t.id}
+                href={formatHash({ page: "tools", tool: t.id, v: vParam })}
+                className="group flex flex-col gap-1.5 rounded-xl border border-[var(--line)] bg-[var(--bg-elevated)] p-3.5 transition-colors hover:border-[var(--line-strong)] hover:bg-[var(--bg-subtle)]/55 active:bg-[var(--bg-subtle)]"
+              >
+                <div className="flex items-center gap-2">
+                  <span className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-[var(--accent-soft)] text-[var(--accent-fg)]">
+                    <Icon className="h-3.5 w-3.5" />
+                  </span>
+                  <span className="text-[13.5px] font-semibold text-[var(--fg)] group-hover:text-[var(--accent-fg)]">
+                    {t.title}
+                  </span>
+                </div>
+                <p className="text-[12px] leading-relaxed text-[var(--fg-muted)]">{t.desc}</p>
+              </a>
+            );
+          })}
         </div>
       </section>
 

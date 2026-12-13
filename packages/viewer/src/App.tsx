@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { ChevronDown, ChevronUp } from "lucide-react";
 import type {
@@ -48,6 +48,15 @@ import { SearchDialog } from "./components/SearchDialog";
 import { Inspector } from "./components/Inspector";
 import { SetupWelcome } from "./components/SetupWelcome";
 import { Kbd, Spinner, cx } from "./components/ui";
+
+const ToolsPage = React.lazy(() => import("./components/tools/ToolsPage"));
+
+const TOOL_TITLES: Record<string, string> = {
+  inst: "指令编解码器",
+  csr: "CSR & Debug 计算器",
+  isa: "-march & Profile 矩阵",
+  normative: "规范条款与参数核查",
+};
 
 // ---------------------------------------------------------------------------
 // Data hooks
@@ -373,6 +382,7 @@ export const App: React.FC = () => {
     [rV],
   );
   const homeHref = formatHash({ page: "home", v: rV });
+  const toolsHref = formatHash({ page: "tools", tool: route.tool ?? "inst", v: rV });
 
   // -------------------------------------------------------------- TOC/spy
   const sections = useMemo(() => tocSections(headBundle, settings.lang), [headBundle, settings.lang]);
@@ -391,7 +401,7 @@ export const App: React.FC = () => {
     if (!index || contentLoading) return;
     if (handledNav.current === navKey) return;
     handledNav.current = navKey;
-    const pageKey = `${route.page}/${route.volume}/${route.chapter}/${route.v}/${route.cmp}`;
+    const pageKey = `${route.page}/${route.volume}/${route.chapter}/${route.tool}/${route.v}/${route.cmp}`;
     const samePage = pageKey === lastPageKey.current;
     lastPageKey.current = pageKey;
     lastProgrammaticScroll.current = Date.now();
@@ -611,11 +621,14 @@ export const App: React.FC = () => {
   // Document title
   useEffect(() => {
     const base = "RISC-V 指令集手册";
-    if (route.page === "chapter" && chapterMeta) {
+    if (route.page === "tools") {
+      const toolLabel = TOOL_TITLES[route.tool ?? "inst"] ?? "工具箱";
+      document.title = `${toolLabel} · 工具箱 · ${base}`;
+    } else if (route.page === "chapter" && chapterMeta) {
       const raw = settings.lang === "en" ? chapterMeta.title_en : chapterMeta.title_zh || chapterMeta.title_en;
       document.title = `${cleanChapterTitle(raw)} · ${base}`;
     } else document.title = base;
-  }, [route.page, chapterMeta, settings.lang]);
+  }, [route.page, route.tool, chapterMeta, settings.lang]);
 
   const onInspect = useCallback((uid: string) => setInspectedUnitId(uid), []);
   const onCopyLink = useCallback(
@@ -713,7 +726,19 @@ export const App: React.FC = () => {
   const showRail = route.page === "chapter";
 
   let page: React.ReactNode;
-  if (route.page === "home") {
+  if (route.page === "tools") {
+    page = (
+      <Suspense fallback={<Spinner label="正在加载工具箱…" />}>
+        <ToolsPage
+          route={route}
+          demoMode={demoMode}
+          dataVersion={dataVersion}
+          onNavigate={navigate}
+          onNotify={showToast}
+        />
+      </Suspense>
+    );
+  } else if (route.page === "home") {
     page = (
       <HomePage
         index={index}
@@ -767,6 +792,9 @@ export const App: React.FC = () => {
         }
         onInspect={onInspect}
         onCopyLink={onCopyLink}
+        demoMode={demoMode}
+        dataVersion={dataVersion}
+        vParam={rV}
       />
     );
   }
@@ -777,12 +805,14 @@ export const App: React.FC = () => {
         index={index}
         snapshot={snapshot}
         volumes={volumes}
-        activeVolumeId={activeVolume?.id}
+        activeVolumeId={route.page === "tools" ? undefined : activeVolume?.id}
         chapterId={route.page === "chapter" ? route.chapter : undefined}
         sections={route.page === "chapter" ? sections : undefined}
         activeSectionId={route.page === "chapter" ? activeSectionId : null}
         sectionHref={makePermalink}
         homeHref={homeHref}
+        toolsHref={toolsHref}
+        isToolsPage={route.page === "tools"}
         demoMode={demoMode}
         settings={settings}
         onUpdateSettings={updateSetting}
@@ -805,24 +835,26 @@ export const App: React.FC = () => {
       />
 
       <div className="mx-auto flex w-full max-w-[110rem]">
-        <BookNav
-          volumes={volumes}
-          activeVolumeId={activeVolume?.id}
-          activeChapterId={route.chapter}
-          sections={sections}
-          activeSectionId={activeSectionId}
-          inlineSections={settings.lang === "parallel" ? "always" : "below-xl"}
-          lang={settings.lang}
-          page={route.page}
-          chapterHref={chapterHref}
-          sectionHref={makePermalink}
-          mobileOpen={mobileNavOpen}
-          onCloseMobile={() => setMobileNavOpen(false)}
-          onSelectVolume={(v) => {
-            const vol = volumes.find((x) => x.id === v);
-            if (vol?.chapters[0]) go({ page: "chapter", volume: v, chapter: vol.chapters[0].id, v: rV });
-          }}
-        />
+        <div className={route.page === "tools" ? "lg:hidden" : undefined}>
+          <BookNav
+            volumes={volumes}
+            activeVolumeId={activeVolume?.id}
+            activeChapterId={route.chapter}
+            sections={sections}
+            activeSectionId={activeSectionId}
+            inlineSections={settings.lang === "parallel" ? "always" : "below-xl"}
+            lang={settings.lang}
+            page={route.page === "chapter" ? "chapter" : "home"}
+            chapterHref={chapterHref}
+            sectionHref={makePermalink}
+            mobileOpen={mobileNavOpen}
+            onCloseMobile={() => setMobileNavOpen(false)}
+            onSelectVolume={(v) => {
+              const vol = volumes.find((x) => x.id === v);
+              if (vol?.chapters[0]) go({ page: "chapter", volume: v, chapter: vol.chapters[0].id, v: rV });
+            }}
+          />
+        </div>
 
         <main className="min-w-0 flex-1 pt-6 pr-[max(1rem,env(safe-area-inset-right))] pl-[max(1rem,env(safe-area-inset-left))] sm:px-10 sm:pt-10 lg:pt-14 xl:px-16">
           {page}
@@ -891,7 +923,9 @@ export const App: React.FC = () => {
         demoMode={demoMode}
         dataVersion={dataVersion}
         lang={settings.lang}
+        vParam={rV}
         onClose={() => setSearchOpen(false)}
+        onNavigate={go}
         onPick={(e: SearchEntry) =>
           go({
             page: "chapter",

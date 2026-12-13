@@ -6,6 +6,10 @@ import {
   DEMO_SEARCH_ENTRIES,
   DEMO_SITE_INDEX,
   DEMO_STRUCTURES,
+  DEMO_TOOLS_CATALOG,
+  DEMO_TOOLS_CSRS,
+  DEMO_TOOLS_INST_DETAILS,
+  DEMO_TOOLS_NORMATIVE,
   DEMO_TREES,
 } from "../demoData";
 import type {
@@ -17,6 +21,10 @@ import type {
   SiteChapterEntry,
   SiteIndex,
   SiteTree,
+  ToolsCatalog,
+  ToolsCsrs,
+  ToolsInstDetails,
+  ToolsNormative,
   UnitMeta,
   UnitMetaShard,
 } from "../types";
@@ -66,6 +74,7 @@ export function setActiveDataVersion(version: string | null): void {
   queryClient.removeQueries({ queryKey: ["meta"] });
   queryClient.removeQueries({ queryKey: ["unitMeta"] });
   queryClient.removeQueries({ queryKey: ["compareLineage"] });
+  queryClient.removeQueries({ queryKey: ["tools"] });
 }
 
 export function resetDataClientCachesForTest(): void {
@@ -341,4 +350,72 @@ export function searchIndexQueryOptions(demoMode: boolean, dataVersion?: string)
 
 export async function fetchSearchIndex(demoMode: boolean): Promise<SearchEntry[]> {
   return queryClient.fetchQuery(searchIndexQueryOptions(demoMode));
+}
+
+export function toolsCatalogQueryOptions(demoMode: boolean, dataVersion?: string) {
+  const versionKey = resolvedVersionKey(demoMode, dataVersion);
+  return queryOptions({
+    queryKey: ["tools", "catalog", demoMode ? "demo" : "live", versionKey] as const,
+    queryFn: async (): Promise<ToolsCatalog> => {
+      if (demoMode) {
+        return DEMO_TOOLS_CATALOG;
+      }
+      return fetchJson<ToolsCatalog>(versionedUrl("tools/catalog.json"));
+    },
+  });
+}
+
+export async function fetchToolsCatalog(demoMode: boolean): Promise<ToolsCatalog> {
+  return queryClient.fetchQuery(toolsCatalogQueryOptions(demoMode));
+}
+
+export function toolsInstDetailsQueryOptions(demoMode: boolean, dataVersion?: string) {
+  const versionKey = resolvedVersionKey(demoMode, dataVersion);
+  return queryOptions({
+    queryKey: ["tools", "instDetails", demoMode ? "demo" : "live", versionKey] as const,
+    queryFn: async (): Promise<ToolsInstDetails> => {
+      if (demoMode) {
+        return DEMO_TOOLS_INST_DETAILS;
+      }
+      return fetchJson<ToolsInstDetails>(versionedUrl("tools/inst-details.json"));
+    },
+  });
+}
+
+export async function fetchToolsInstDetails(demoMode: boolean): Promise<ToolsInstDetails> {
+  return queryClient.fetchQuery(toolsInstDetailsQueryOptions(demoMode));
+}
+
+export function toolsCsrsQueryOptions(demoMode: boolean, dataVersion?: string) {
+  const versionKey = resolvedVersionKey(demoMode, dataVersion);
+  return queryOptions({
+    queryKey: ["tools", "csrs", demoMode ? "demo" : "live", versionKey] as const,
+    queryFn: async (): Promise<ToolsCsrs> => {
+      if (demoMode) {
+        return DEMO_TOOLS_CSRS;
+      }
+      return fetchJson<ToolsCsrs>(versionedUrl("tools/csrs.json"));
+    },
+  });
+}
+
+export async function fetchToolsCsrs(demoMode: boolean): Promise<ToolsCsrs> {
+  return queryClient.fetchQuery(toolsCsrsQueryOptions(demoMode));
+}
+
+export function toolsNormativeQueryOptions(demoMode: boolean, dataVersion?: string) {
+  const versionKey = resolvedVersionKey(demoMode, dataVersion);
+  return queryOptions({
+    queryKey: ["tools", "normative", demoMode ? "demo" : "live", versionKey] as const,
+    queryFn: async (): Promise<ToolsNormative> => {
+      if (demoMode) {
+        return DEMO_TOOLS_NORMATIVE;
+      }
+      return fetchJson<ToolsNormative>(versionedUrl("tools/normative.json"));
+    },
+  });
+}
+
+export async function fetchToolsNormative(demoMode: boolean): Promise<ToolsNormative> {
+  return queryClient.fetchQuery(toolsNormativeQueryOptions(demoMode));
 }

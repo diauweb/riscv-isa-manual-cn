@@ -132,6 +132,10 @@ export function collectSnapshotOfflineUrls(
   const versioned = (rel: string) => `${base}/${rel}${ base.includes("?") ? "&" : "?" }v=${ver}`;
   urls.add(versioned("anchors.json"));
   urls.add(versioned("search.json"));
+  urls.add(versioned("tools/catalog.json"));
+  urls.add(versioned("tools/inst-details.json"));
+  urls.add(versioned("tools/csrs.json"));
+  urls.add(versioned("tools/normative.json"));
   return [...urls];
 }
 

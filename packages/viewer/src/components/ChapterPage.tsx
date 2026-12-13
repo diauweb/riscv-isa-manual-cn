@@ -1,4 +1,5 @@
-import React, { useMemo } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useQuery } from "@tanstack/react-query";
 import {
   AlertCircle,
   ArrowLeft,
@@ -22,8 +23,15 @@ import {
   formatTocChapterTitle,
   shortSha,
 } from "../lib/snapshots";
+import { toolsCatalogQueryOptions } from "../utils/dataClient";
 import { DocBlock } from "./DocBlock";
 import { CompareBody } from "./CompareBody";
+import {
+  QuickCard,
+  buildSymbolIndex,
+  resolveInlineSymbol,
+  type QuickCardTarget,
+} from "./tools/QuickCard";
 import { Spinner, cx } from "./ui";
 
 export interface CompareState {
@@ -52,6 +60,9 @@ interface ChapterPageProps {
   onShowChanges?: () => void;
   onInspect: (unitId: string) => void;
   onCopyLink: (href: string) => void;
+  demoMode?: boolean;
+  dataVersion?: string;
+  vParam?: string;
 }
 
 const ProgressMeter: React.FC<{ bundle: ResolvedChapter }> = ({ bundle }) => {
@@ -94,11 +105,83 @@ export const ChapterPage: React.FC<ChapterPageProps> = ({
   onShowChanges,
   onInspect,
   onCopyLink,
+  demoMode = false,
+  dataVersion = "",
+  vParam,
 }) => {
+  const articleRef = useRef<HTMLElement>(null);
+  const [quickCard, setQuickCard] = useState<QuickCardTarget | null>(null);
+
+  const catalogQuery = useQuery({
+    ...toolsCatalogQueryOptions(demoMode, dataVersion),
+    enabled: Boolean(bundle || compare),
+  });
+  const symbolIndex = useMemo(
+    () => (catalogQuery.data ? buildSymbolIndex(catalogQuery.data) : null),
+    [catalogQuery.data],
+  );
+
   const headBundle = bundle ?? compare?.baseBundle ?? null;
   const lang = settings.lang;
   const sectnum = headBundle ? headBundle.sectnum : chapter.sectnum;
   const sectname = headBundle ? headBundle.sectname : chapter.sectname;
+
+  useEffect(() => {
+    setQuickCard(null);
+  }, [chapter.id, snapshot.sha]);
+
+  // Visually hint clickable CSR / instruction symbols without mutating raw HTML strings.
+  useEffect(() => {
+    const root = articleRef.current;
+    if (!root || !symbolIndex || loading) return;
+    const codes = root.querySelectorAll<HTMLElement>(".doc-prose code");
+    for (const code of codes) {
+      if (code.closest("pre, a")) {
+        if (code.hasAttribute("data-rv-symbol")) {
+          code.removeAttribute("data-rv-symbol");
+          code.removeAttribute("title");
+        }
+        continue;
+      }
+      const match = resolveInlineSymbol(code.textContent ?? "", symbolIndex);
+      if (match) {
+        code.dataset.rvSymbol = match.kind;
+        code.title =
+          match.kind === "csr"
+            ? `点击速查 ${match.fieldName ? `${match.csr.name}.${match.fieldName}` : match.csr.name} (${match.csr.address_hex})`
+            : `点击速查指令 ${match.inst.name} (${match.inst.length}-bit)`;
+      } else if (code.hasAttribute("data-rv-symbol")) {
+        code.removeAttribute("data-rv-symbol");
+        code.removeAttribute("title");
+      }
+    }
+  }, [symbolIndex, bundle, compare, lang, loading]);
+
+  const handleSymbolClickCapture = useCallback(
+    (e: React.MouseEvent) => {
+      if (
+        !symbolIndex ||
+        e.button !== 0 ||
+        e.metaKey ||
+        e.ctrlKey ||
+        e.shiftKey ||
+        e.altKey
+      ) {
+        return;
+      }
+      const sel = window.getSelection();
+      if (sel && !sel.isCollapsed) return;
+      const code = (e.target as HTMLElement | null)?.closest?.(".doc-prose code") as
+        | HTMLElement
+        | null;
+      if (!code || code.closest("pre, a")) return;
+      const match = resolveInlineSymbol(code.textContent ?? "", symbolIndex);
+      if (!match) return;
+      e.stopPropagation();
+      setQuickCard((prev) => (prev?.anchorEl === code ? null : { match, anchorEl: code }));
+    },
+    [symbolIndex],
+  );
 
   const titleZh = cleanChapterTitle(headBundle?.title_zh || chapter.title_zh || chapter.title_en);
   const titleEn = cleanChapterTitle(headBundle?.title_en || chapter.title_en);
@@ -196,7 +279,9 @@ export const ChapterPage: React.FC<ChapterPageProps> = ({
 
   return (
     <article
+      ref={articleRef}
       data-lang={lang}
+      onClickCapture={handleSymbolClickCapture}
       className={cx(
         "doc-article mx-auto w-full pb-24",
         lang === "parallel" ? "max-w-[78rem]" : "max-w-[46rem]",
@@ -337,6 +422,13 @@ export const ChapterPage: React.FC<ChapterPageProps> = ({
           )}
         </nav>
       )}
+      <QuickCard
+        target={quickCard}
+        demoMode={demoMode}
+        dataVersion={dataVersion}
+        vParam={vParam}
+        onClose={() => setQuickCard(null)}
+      />
     </article>
   );
 };

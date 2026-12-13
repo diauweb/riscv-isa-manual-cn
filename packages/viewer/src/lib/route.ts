@@ -7,24 +7,44 @@ import type { VolumeId } from "../types";
  *
  *   #/                                   home (book overview)
  *   #/<volume>/<chapter>                 read a chapter
+ *   #/tools/<tool>                       interactive RISC-V structured-data tools
  *
  * Optional query parameters (after `?` inside the hash):
- *   v    snapshot ref (ratified tag or SHA prefix); omitted = site default
- *   cmp  base snapshot ref; present = compare mode (`v` is the target)
- *   at   anchor / section id / `u-<unit id prefix>` to scroll to
+ *   v        snapshot ref (ratified tag or SHA prefix); omitted = site default
+ *   cmp      base snapshot ref; present = compare mode (`v` is the target)
+ *   at       anchor / section id / `u-<unit id prefix>` to scroll to
+ *   q        tool search / decoder input
+ *   reg      CSR / Debug register name or hex address
+ *   val      register hex value
+ *   xlen     register width ("32" | "64")
+ *   march    ISA `-march` string
+ *   profile  selected Profile name(s)
+ *   vol      normative rules volume filter
+ *   ch       normative rules chapter filter
  */
-export type Page = "home" | "chapter";
+export type Page = "home" | "chapter" | "tools";
+export type ToolTab = "inst" | "csr" | "isa" | "normative";
 
 export interface Route {
   page: Page;
   volume?: VolumeId;
   chapter?: string;
+  tool?: ToolTab;
   v?: string;
   cmp?: string;
   at?: string;
+  q?: string;
+  reg?: string;
+  val?: string;
+  xlen?: "32" | "64";
+  march?: string;
+  profile?: string;
+  vol?: string;
+  ch?: string;
 }
 
 const VOLUMES: VolumeId[] = ["unpriv", "priv", "profiles", "debug"];
+const TOOL_TABS: ToolTab[] = ["inst", "csr", "isa", "normative"];
 
 function enc(segment: string): string {
   return encodeURIComponent(segment).replace(/%3A/gi, ":");
@@ -52,6 +72,26 @@ export function parseHash(hash: string): Route {
     at: query.get("at") || undefined,
   };
 
+  if (segs[0] === "tools") {
+    const rawTool = segs[1];
+    const tool = rawTool && TOOL_TABS.includes(rawTool as ToolTab) ? (rawTool as ToolTab) : undefined;
+    const rawXlen = query.get("xlen");
+    const xlen = rawXlen === "32" || rawXlen === "64" ? rawXlen : undefined;
+    return {
+      page: "tools",
+      tool,
+      ...common,
+      q: query.get("q") || undefined,
+      reg: query.get("reg") || undefined,
+      val: query.get("val") || undefined,
+      xlen,
+      march: query.get("march") || undefined,
+      profile: query.get("profile") || undefined,
+      vol: query.get("vol") || undefined,
+      ch: query.get("ch") || undefined,
+    };
+  }
+
   if (segs.length >= 1 && VOLUMES.includes(segs[0] as VolumeId)) {
     return {
       page: "chapter",
@@ -67,11 +107,23 @@ export function formatHash(route: Route): string {
   let path = "/";
   if (route.page === "chapter" && route.volume) {
     path = `/${route.volume}${route.chapter ? `/${enc(route.chapter)}` : ""}`;
+  } else if (route.page === "tools") {
+    path = `/tools${route.tool ? `/${enc(route.tool)}` : ""}`;
   }
   const q = new URLSearchParams();
   if (route.v) q.set("v", route.v);
   if (route.page === "chapter" && route.cmp) q.set("cmp", route.cmp);
   if (route.at) q.set("at", route.at);
+  if (route.page === "tools") {
+    if (route.q) q.set("q", route.q);
+    if (route.reg) q.set("reg", route.reg);
+    if (route.val) q.set("val", route.val);
+    if (route.xlen) q.set("xlen", route.xlen);
+    if (route.march) q.set("march", route.march);
+    if (route.profile) q.set("profile", route.profile);
+    if (route.vol) q.set("vol", route.vol);
+    if (route.ch) q.set("ch", route.ch);
+  }
   const qs = q.toString().replace(/%3A/gi, ":");
   return `#${path}${qs ? `?${qs}` : ""}`;
 }

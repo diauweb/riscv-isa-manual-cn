@@ -238,6 +238,10 @@ describe("PWA manifest, icons, and bundle precache filtering", () => {
     const ver = encodeURIComponent(siteDataVersion(DEMO_SITE_INDEX));
     expect(urls).toContain(`./data/anchors.json?v=${ver}`);
     expect(urls).toContain(`./data/search.json?v=${ver}`);
+    expect(urls).toContain(`./data/tools/catalog.json?v=${ver}`);
+    expect(urls).toContain(`./data/tools/inst-details.json?v=${ver}`);
+    expect(urls).toContain(`./data/tools/csrs.json?v=${ver}`);
+    expect(urls).toContain(`./data/tools/normative.json?v=${ver}`);
     expect(urls.some((u) => u.startsWith("./data/chapters/"))).toBe(true);
     expect(urls.some((u) => u.startsWith("./data/packs/"))).toBe(true);
 

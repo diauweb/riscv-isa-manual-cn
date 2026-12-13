@@ -16,6 +16,7 @@ import {
   Smartphone,
   Sun,
   Trash2,
+  Wrench,
   X,
 } from "lucide-react";
 import type { SiteIndex, SiteSnapshot, SiteVolume, VolumeId } from "../types";
@@ -48,6 +49,8 @@ interface TopBarProps {
   activeSectionId?: string | null;
   sectionHref?: (id: string) => string;
   homeHref: string;
+  toolsHref: string;
+  isToolsPage?: boolean;
   demoMode: boolean;
   settings: ReaderSettings;
   onUpdateSettings: <K extends keyof ReaderSettings>(k: K, v: ReaderSettings[K]) => void;
@@ -492,6 +495,8 @@ export const TopBar: React.FC<TopBarProps> = ({
   activeSectionId = null,
   sectionHref,
   homeHref,
+  toolsHref,
+  isToolsPage = false,
   demoMode,
   settings,
   onUpdateSettings,
@@ -527,33 +532,71 @@ export const TopBar: React.FC<TopBarProps> = ({
           )}
         </a>
 
-        {volumes.length > 1 && (
+        {volumes.length > 0 && (
           <nav className="ml-2 hidden items-center gap-1 md:flex">
-            {volumes.map((v) => (
-              <button
-                key={v.id}
-                type="button"
-                onClick={() => onSelectVolume(v.id)}
-                className={cx(
-                  "cursor-pointer rounded-md px-2.5 py-1.5 text-[13.5px] transition-colors",
-                  activeVolumeId === v.id
-                    ? "font-medium text-[var(--fg)]"
-                    : "text-[var(--fg-muted)] hover:text-[var(--fg)]",
-                )}
-              >
-                {shortVolumeLabel(v, settings.lang)}
-                <span
+            {volumes.length > 1 &&
+              volumes.map((v) => (
+                <button
+                  key={v.id}
+                  type="button"
+                  onClick={() => onSelectVolume(v.id)}
                   className={cx(
-                    "mx-auto mt-0.5 block h-0.5 rounded-full transition-all",
-                    activeVolumeId === v.id ? "w-4 bg-[var(--accent)]" : "w-0",
+                    "cursor-pointer rounded-md px-2.5 py-1.5 text-[13.5px] transition-colors",
+                    !isToolsPage && activeVolumeId === v.id
+                      ? "font-medium text-[var(--fg)]"
+                      : "text-[var(--fg-muted)] hover:text-[var(--fg)]",
                   )}
-                />
-              </button>
-            ))}
+                >
+                  {shortVolumeLabel(v, settings.lang)}
+                  <span
+                    className={cx(
+                      "mx-auto mt-0.5 block h-0.5 rounded-full transition-all",
+                      !isToolsPage && activeVolumeId === v.id ? "w-4 bg-[var(--accent)]" : "w-0",
+                    )}
+                  />
+                </button>
+              ))}
+            {volumes.length > 1 && (
+              <span aria-hidden="true" className="mx-1 h-4 w-px bg-[var(--line)]" />
+            )}
+            <a
+              href={toolsHref}
+              className={cx(
+                "inline-flex flex-col items-center rounded-md px-2.5 py-1.5 text-[13.5px] transition-colors",
+                isToolsPage
+                  ? "font-medium text-[var(--fg)]"
+                  : "text-[var(--fg-muted)] hover:text-[var(--fg)]",
+              )}
+            >
+              <span className="inline-flex items-center gap-1.5">
+                <Wrench className="h-3.5 w-3.5" />
+                <span>工具箱</span>
+              </span>
+              <span
+                className={cx(
+                  "mx-auto mt-0.5 block h-0.5 rounded-full transition-all",
+                  isToolsPage ? "w-4 bg-[var(--accent)]" : "w-0",
+                )}
+              />
+            </a>
           </nav>
         )}
 
         <div className="flex-1" />
+
+        <a
+          href={toolsHref}
+          aria-label="工具箱"
+          title="工具箱"
+          className={cx(
+            "inline-flex h-9 min-w-9 shrink-0 items-center justify-center rounded-lg px-2 transition-colors md:hidden",
+            isToolsPage
+              ? "bg-[var(--accent-soft)] text-[var(--accent-fg)]"
+              : "text-[var(--fg-muted)] hover:bg-[var(--bg-subtle)] hover:text-[var(--fg)] active:bg-[var(--bg-subtle)]",
+          )}
+        >
+          <Wrench className="h-4 w-4" />
+        </a>
 
         <button
           type="button"
