@@ -8,6 +8,7 @@ import type {
   ToolsXlen,
 } from "@riscv-cn/schema";
 import type { BitSegment, BitSegmentKind } from "../../components/tools/BitRuler";
+import { getMessages, type UiLocale } from "../i18n";
 
 // ============================================================================
 // Register tables (Integer, Floating-Point, Vector)
@@ -444,7 +445,9 @@ function extractVariableFromWord(
   word: number,
   variable: ToolsInstVariable,
   csrs: ToolsCatalogCsr[],
+  locale: UiLocale = "zh",
 ): DecodedVariable {
+  const m = getMessages(locale).codecs.inst;
   const leftShift = variable.left_shift ?? 0;
   const signExtend = Boolean(variable.sign_extend);
   const role = classifyVariable(variable.name);
@@ -546,15 +549,15 @@ function extractVariableFromWord(
       )
       .join(" | ");
     immSteps.push({
-      title: "1. 按逻辑高位到低位拼接散落位段",
-      detail: `${partsDesc} → 0b${rawBin} (${bitWidth} 位)`,
+      title: m.immScatterTitle,
+      detail: m.immScatterDetail(partsDesc, rawBin, bitWidth),
     });
   } else if (slices.length === 1) {
     const s = slices[0];
     const range = s.msb === s.lsb ? `bit[${s.msb}]` : `bits[${s.msb}:${s.lsb}]`;
     immSteps.push({
-      title: "1. 提取字段位段",
-      detail: `${range} = 0b${rawBin} (${bitWidth} 位，无符号值 ${rawValue})`,
+      title: m.immExtractTitle,
+      detail: m.immExtractDetail(range, rawBin, bitWidth, rawValue),
     });
   }
 
@@ -562,8 +565,8 @@ function extractVariableFromWord(
   if (leftShift > 0) {
     const shiftedBin = rawBin + "0".repeat(leftShift);
     immSteps.push({
-      title: `${stepIdx}. 左移 ${leftShift} 位（低位补 0）`,
-      detail: `0b${rawBin} << ${leftShift} = 0b${shiftedBin}（有效宽度 ${effectiveWidth} 位）`,
+      title: m.immShiftTitle(stepIdx, leftShift),
+      detail: m.immShiftDetail(rawBin, leftShift, shiftedBin, effectiveWidth),
     });
     stepIdx++;
   }
@@ -572,15 +575,15 @@ function extractVariableFromWord(
     const signBit = (rawValue >>> (bitWidth - 1)) & 1;
     const hex32 = `0x${(finalValue >>> 0).toString(16).padStart(8, "0")}`;
     immSteps.push({
-      title: `${stepIdx}. 符号扩展（最高位 = ${signBit}）`,
+      title: m.immSignExtTitle(stepIdx, signBit),
       detail:
         signBit === 1
-          ? `符号位为 1，按补码向高位补 1 → ${finalValue} (${hex32})`
-          : `符号位为 0，向高位补 0 → ${finalValue} (0x${finalValue.toString(16)})`,
+          ? m.immSignExtOne(finalValue, hex32)
+          : m.immSignExtZero(finalValue, `0x${finalValue.toString(16)}`),
     });
   } else {
     immSteps.push({
-      title: `${stepIdx}. 零扩展（无符号值）`,
+      title: m.immZeroExtTitle(stepIdx),
       detail: `${finalValue} (0x${finalValue.toString(16)})`,
     });
   }
@@ -666,7 +669,9 @@ function buildInstructionBitSegments(
   inst: ToolsCatalogInst,
   word: number,
   vars: DecodedVariable[],
+  locale: UiLocale = "zh",
 ): BitSegment[] {
+  const m = getMessages(locale).codecs.inst;
   const width = inst.length;
   const segments: BitSegment[] = [];
   const occupied = new Uint8Array(width);
@@ -767,7 +772,7 @@ function buildInstructionBitSegments(
       sublabel: bitsStr,
       bits: bitsStr,
       kind,
-      description: `固定编码位 [${msb}:${lsb}] = 0b${bitsStr}`,
+      description: m.fixedBitDesc(msb, lsb, bitsStr),
     });
   }
 
@@ -807,8 +812,10 @@ export function decodeInstruction(
   wordInput: number,
   catalog: ToolsCatalog,
   details?: ToolsInstDetails | null,
-  options?: { xlen?: ToolsXlen; width?: 16 | 32 },
+  options?: { xlen?: ToolsXlen; width?: 16 | 32; preferId?: string; locale?: UiLocale },
 ): DecodeInstructionResult {
+  const locale = options?.locale ?? "zh";
+  const m = getMessages(locale).codecs.inst;
   const word = wordInput >>> 0;
   const width = options?.width ?? inferWordWidth(word);
   const maskedWord = width === 16 ? word & 0xffff : word;
@@ -826,7 +833,7 @@ export function decodeInstruction(
       width,
       hex,
       binary,
-      error: `未找到与 ${hex}（${width} 位）匹配的 RISC-V 指令编码`,
+      error: m.decodeNoMatch(hex, width),
     };
   }
 
@@ -836,7 +843,7 @@ export function decodeInstruction(
     const detail = details?.instructions[inst.id];
     const varDefs = detail?.variables ?? inferFallbackVariablesFromPattern(inst);
     const decodedVars = varDefs.map((v) =>
-      extractVariableFromWord(maskedWord, v, catalog.csrs),
+      extractVariableFromWord(maskedWord, v, catalog.csrs, locale),
     );
     const hasNotViolation = decodedVars.some((v) => v.violatedNot);
     const xlenMatch = inst.xlen === undefined || inst.xlen === preferredXlen ? 1 : 0;
@@ -867,18 +874,19 @@ export function decodeInstruction(
     return a.inst.name.localeCompare(b.inst.name);
   });
 
-  const best = evaluated[0];
+  // An instruction document can explicitly select one of several overlapping encodings.
+  const best = evaluated.find((e) => e.inst.id === options?.preferId) ?? evaluated[0];
   const warnings: string[] = [];
   if (best.hasNotViolation) {
-    warnings.push("当前编码命中了该指令的保留/HINT 字段约束（not 规则），硬件可能将其视为 HINT 或非法指令。");
+    warnings.push(m.decodeWarnNot);
   }
   if (options?.xlen && best.inst.xlen && best.inst.xlen !== options.xlen) {
-    warnings.push(`该指令仅定义于 RV${best.inst.xlen}，与当前选择的 RV${options.xlen} 不同。`);
+    warnings.push(m.decodeWarnXlen(best.inst.xlen, options.xlen));
   }
 
   const disassembly = formatDisassembly(best.inst, best.decodedVars, true);
   const disassemblyCanonical = formatDisassembly(best.inst, best.decodedVars, false);
-  const segments = buildInstructionBitSegments(best.inst, maskedWord, best.decodedVars);
+  const segments = buildInstructionBitSegments(best.inst, maskedWord, best.decodedVars, locale);
 
   return {
     ok: true,
@@ -894,7 +902,7 @@ export function decodeInstruction(
       disassemblyCanonical,
       segments,
       warnings,
-      alternatives: evaluated.slice(1).map((e) => e.inst),
+      alternatives: evaluated.filter((e) => e !== best).map((e) => e.inst),
     },
   };
 }
@@ -1094,7 +1102,7 @@ function normalizeVarAlias(templateName: string, varMap: Map<string, ToolsInstVa
   return undefined;
 }
 
-function packVariableIntoWord(
+export function packVariableIntoWord(
   word: number,
   variable: ToolsInstVariable,
   rawFieldVal: number,
@@ -1122,12 +1130,14 @@ export function encodeAssembly(
   asm: string,
   catalog: ToolsCatalog,
   details?: ToolsInstDetails | null,
-  options?: { xlen?: ToolsXlen },
+  options?: { xlen?: ToolsXlen; locale?: UiLocale },
 ): EncodeAssemblyResult {
+  const locale = options?.locale ?? "zh";
+  const m = getMessages(locale).codecs.inst;
   // Strip inline comments
   const cleaned = asm.replace(/(#|\/\/).*$/, "").trim();
   if (!cleaned) {
-    return { ok: false, error: "请输入 RISC-V 汇编指令，例如 addi a0, a1, -16" };
+    return { ok: false, error: m.encodeEmpty };
   }
 
   const firstSpace = cleaned.search(/\s/);
@@ -1157,7 +1167,7 @@ export function encodeAssembly(
   if (matchingInsts.length === 0) {
     return {
       ok: false,
-      error: `未知指令助记符 "${mnemonic}"，请检查拼写或查看指令参考表`,
+      error: m.encodeUnknownMnemonic(mnemonic),
     };
   }
 
@@ -1166,7 +1176,7 @@ export function encodeAssembly(
   if (!detail) {
     return {
       ok: false,
-      error: `指令 "${inst.name}" 缺少详细位域定义，请等待指令详情数据加载完成`,
+      error: m.encodeMissingDetail(inst.name),
     };
   }
 
@@ -1197,7 +1207,7 @@ export function encodeAssembly(
   if (normalizedOperands.length !== slots.length) {
     return {
       ok: false,
-      error: `指令 ${inst.name} 需要 ${slots.length} 个操作数（格式：${inst.name} ${inst.assembly}），当前提供了 ${normalizedOperands.length} 个`,
+      error: m.encodeOperandCount(inst.name, inst.assembly, slots.length, normalizedOperands.length),
     };
   }
 
@@ -1209,7 +1219,7 @@ export function encodeAssembly(
       if (!memMatch) {
         return {
           ok: false,
-          error: `第 ${i + 1} 个操作数 "${token}" 格式错误，期望内存寻址形式 imm(rs1)（例如 8(sp)）`,
+          error: m.encodeMemFormat(i + 1, token),
         };
       }
       const immTok = memMatch[1].trim() || "0";
@@ -1232,7 +1242,7 @@ export function encodeAssembly(
       if (slotLower === "sp" || slotLower === "x2") {
         const reg = parseRegister(rawTok, "x");
         if (!reg || reg.index !== 2) {
-          return { ok: false, error: `该指令要求固定使用栈指针寄存器 sp (x2)，当前输入为 "${rawTok}"` };
+          return { ok: false, error: m.encodeSpRequired(rawTok) };
         }
         continue;
       }
@@ -1251,17 +1261,17 @@ export function encodeAssembly(
       const reg = parseRegister(rawTok, role.regFile);
       if (!reg) {
         const regKindLabel =
-          role.regFile === "f" ? "浮点寄存器 (f0-f31 / ft0-ft11)" : role.regFile === "v" ? "向量寄存器 (v0-v31)" : "整数寄存器 (x0-x31 / zero-t6)";
+          role.regFile === "f" ? m.regFpLabel : role.regFile === "v" ? m.regVecLabel : m.regIntLabel;
         return {
           ok: false,
-          error: `字段 ${variable.name} 无法识别寄存器 "${rawTok}"，期望有效的${regKindLabel}`,
+          error: m.encodeInvalidReg(variable.name, rawTok, regKindLabel),
         };
       }
       if (role.prime) {
         if (reg.index < 8 || reg.index > 15) {
           return {
             ok: false,
-            error: `压缩指令字段 ${variable.name} 仅支持寄存器 ${role.regFile}8-${role.regFile}15（s0-s1, a0-a5），当前为 ${reg.abi} (${reg.canonical})`,
+            error: m.encodePrimeRegRange(variable.name, role.regFile, reg.abi, reg.canonical),
           };
         }
         rawFieldVal = reg.index - 8;
@@ -1279,7 +1289,7 @@ export function encodeAssembly(
         if (num === null || num < 0 || num > 0xfff) {
           return {
             ok: false,
-            error: `字段 csr 无效："${rawTok}" 不是已知 CSR 名称，也不是有效的 12 位地址 (0x000-0xfff)`,
+            error: m.encodeInvalidCsr(rawTok),
           };
         }
         rawFieldVal = num;
@@ -1289,7 +1299,7 @@ export function encodeAssembly(
       if (rm === undefined) {
         return {
           ok: false,
-          error: `无效舍入模式 "${rawTok}"，可选值：rne, rtz, rdn, rup, rmm, dyn`,
+          error: m.encodeInvalidRm(rawTok),
         };
       }
       rawFieldVal = rm;
@@ -1298,7 +1308,7 @@ export function encodeAssembly(
       if (imm === null) {
         return {
           ok: false,
-          error: `字段 ${variable.name} 需要数值立即数，无法解析 "${rawTok}"`,
+          error: m.encodeInvalidImm(variable.name, rawTok),
         };
       }
 
@@ -1317,14 +1327,14 @@ export function encodeAssembly(
         } else {
           return {
             ok: false,
-            error: `字段 ${variable.name} 的值 ${imm} 超出 ${bitWidth} 位高位立即数范围 [0, 0x${maxUnsigned.toString(16)}]`,
+            error: m.encodeUpperImmRange(variable.name, imm, bitWidth, maxUnsigned.toString(16)),
           };
         }
         const mask = ((1 << bitWidth) - 1) >>> 0;
         if (unshifted < minSigned || unshifted > maxUnsigned) {
           return {
             ok: false,
-            error: `字段 ${variable.name} 的值 ${imm} 超出 ${bitWidth} 位高位立即数范围`,
+            error: m.encodeUpperImmRangeSimple(variable.name, imm, bitWidth),
           };
         }
         rawFieldVal = (unshifted & mask) >>> 0;
@@ -1332,7 +1342,7 @@ export function encodeAssembly(
         if (leftShift > 0 && imm % align !== 0) {
           return {
             ok: false,
-            error: `字段 ${variable.name} 的值 ${imm} 未按 ${align} 字节对齐（必须为 ${align} 的倍数）`,
+            error: m.encodeUnalignedImm(variable.name, imm, align),
           };
         }
 
@@ -1343,7 +1353,13 @@ export function encodeAssembly(
           if (unshifted < minUnshifted || unshifted > maxUnshifted) {
             return {
               ok: false,
-              error: `字段 ${variable.name} 的值 ${imm} 超出 ${bitWidth + leftShift} 位有符号范围 [${minUnshifted * align}, ${maxUnshifted * align}]`,
+              error: m.encodeSignedRange(
+                variable.name,
+                imm,
+                bitWidth + leftShift,
+                minUnshifted * align,
+                maxUnshifted * align,
+              ),
             };
           }
           const mask = bitWidth === 32 ? 0xffffffff : ((1 << bitWidth) - 1) >>> 0;
@@ -1353,7 +1369,12 @@ export function encodeAssembly(
           if (unshifted < 0 || unshifted > maxUnshifted) {
             return {
               ok: false,
-              error: `字段 ${variable.name} 的值 ${imm} 超出 ${bitWidth + leftShift} 位无符号范围 [0, ${maxUnshifted * align}]`,
+              error: m.encodeUnsignedRange(
+                variable.name,
+                imm,
+                bitWidth + leftShift,
+                maxUnshifted * align,
+              ),
             };
           }
           rawFieldVal = unshifted >>> 0;
@@ -1364,7 +1385,7 @@ export function encodeAssembly(
     if (variable.not && variable.not.includes(rawFieldVal)) {
       return {
         ok: false,
-        error: `指令 ${inst.name} 的字段 ${variable.name} 不允许取原始编码值 ${rawFieldVal}（属于保留/HINT 编码）`,
+        error: m.encodeNotConstraint(inst.name, variable.name, rawFieldVal),
       };
     }
 
@@ -1384,10 +1405,11 @@ export function encodeAssembly(
   const decodedRes = decodeInstruction(maskedWord, catalog, details, {
     xlen: inst.xlen ?? preferredXlen,
     width,
+    locale,
   });
 
   if (!decodedRes.ok) {
-    return { ok: false, error: `编码结果校验失败：${decodedRes.error}` };
+    return { ok: false, error: m.encodeVerifyFailed(decodedRes.error) };
   }
 
   return {
@@ -1399,4 +1421,23 @@ export function encodeAssembly(
     decoded: decodedRes.decoded,
     pseudoExpanded,
   };
+}
+
+/** A reproducible example for an entry. Only change fields described by this encoding. */
+export function instructionExample(inst: ToolsCatalogInst, detail: ToolsInstDetail): number {
+  let word = inst.match;
+  for (const variable of detail.variables) {
+    const role = classifyVariable(variable.name);
+    const width = parseBitLocation(variable.location).reduce((n, slice) => n + slice.width, 0);
+    const count = 2 ** width;
+    const suggested = role.kind === "reg" ? (role.segmentKind === "rd" ? 10 : role.segmentKind === "rs1" ? 11 : 12)
+      : role.kind === "csr" ? 0x300
+      : role.kind === "rm" ? 7
+      : inst.name === "addi" ? -16
+      : Math.max(1, 16 >> (variable.left_shift ?? 0));
+    let raw = (suggested + count) % count;
+    for (let n = 0; n < count && variable.not?.includes(raw); n++) raw = (raw + 1) % count;
+    word = packVariableIntoWord(word, variable, raw);
+  }
+  return ((word & ~inst.mask) | inst.match) >>> 0;
 }

@@ -1,6 +1,7 @@
 import React, { useEffect, useId, useRef, useState } from "react";
 import { Dialog, Popover as RadixPopover, RadioGroup, Switch as RadixSwitch } from "radix-ui";
 import { X } from "lucide-react";
+import { useI18n } from "../lib/i18n";
 import { useMediaQuery } from "../lib/scroll";
 
 export function cx(...parts: Array<string | false | null | undefined>): string {
@@ -106,6 +107,7 @@ export const Popover: React.FC<{
   mobileTitle?: string;
   ariaLabel?: string;
 }> = ({ trigger, children, align = "left", className, panelClassName, mobileTitle, ariaLabel }) => {
+  const { t } = useI18n();
   const [open, setOpen] = useState(false);
   const [vvMaxHeight, setVvMaxHeight] = useState<number | null>(null);
   const sheetRef = useRef<HTMLDivElement>(null);
@@ -180,7 +182,7 @@ export const Popover: React.FC<{
                 <Dialog.Close asChild>
                   <button
                     type="button"
-                    aria-label="关闭"
+                    aria-label={t.common.close}
                     className="-mr-1.5 inline-flex h-8 w-8 cursor-pointer items-center justify-center rounded-lg text-[var(--fg-faint)] hover:bg-[var(--bg-subtle)] hover:text-[var(--fg)] active:bg-[var(--bg-subtle)]"
                   >
                     <X className="h-4 w-4" />
@@ -188,7 +190,7 @@ export const Popover: React.FC<{
                 </Dialog.Close>
               </div>
             ) : (
-              <Dialog.Title className="sr-only">弹出面板</Dialog.Title>
+              <Dialog.Title className="sr-only">{t.ui.popoverDefaultTitle}</Dialog.Title>
             )}
             <div className="flex min-h-0 flex-1 flex-col overflow-y-auto overscroll-contain">
               {children(close)}

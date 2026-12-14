@@ -7,13 +7,16 @@ import type {
   ToolsRequirementExpr,
   ToolsXlen,
 } from "@riscv-cn/schema";
+import { getMessages, type UiLocale } from "../i18n";
+import type { ReadingLang } from "../settings";
 
 // ============================================================================
 // Canonical RISC-V ISA Ordering & Macro Expansion
 // ============================================================================
 
-const SINGLE_LETTER_ORDER = "IEMAFDQLCBJTPVH";
-const Z_SUBGROUP_ORDER = "imafdqcbkv";
+// ISA manual v20260120, §36.1, table 1 and "Additional Standard Unprivileged Extensions".
+const SINGLE_LETTER_ORDER = "iemafdgqcbpvh";
+const Z_SUBGROUP_ORDER = "imafdqlcbkjtpvh";
 
 const G_EXPANSION = ["I", "M", "A", "F", "D", "Zicsr", "Zifencei"] as const;
 
@@ -45,53 +48,50 @@ const BUILTIN_IMPLIES: Record<string, string[]> = {
   zfhmin: ["F"],
 };
 
-const BUILTIN_CONFLICTS: Array<[string, string, string]> = [
-  ["i", "e", "基础整数集 I 与嵌入式基础整数集 E 互斥"],
-  ["f", "zfinx", "浮点寄存器扩展 F 与整数寄存器浮点扩展 Zfinx 互斥"],
-  ["d", "zdinx", "双精度浮点扩展 D 与 Zdinx 互斥"],
-  ["zcd", "zcmp", "压缩双精度浮点加载/存储 Zcd 与 Zcmp 编码冲突"],
-  ["zcd", "zcmt", "压缩双精度浮点加载/存储 Zcd 与 Zcmt 编码冲突"],
-];
-
-function singleLetterRank(ch: string): number {
-  const idx = SINGLE_LETTER_ORDER.indexOf(ch.toUpperCase());
-  return idx === -1 ? 999 : idx;
+function getBuiltinConflicts(locale: UiLocale = "zh"): Array<[string, string, string]> {
+  const m = getMessages(locale).codecs.isa;
+  return [
+    ["i", "e", m.conflictIE],
+    ["f", "zfinx", m.conflictFZfinx],
+    ["d", "zdinx", m.conflictDZdinx],
+    ["zcd", "zcmp", m.conflictZcdZcmp],
+    ["zcd", "zcmt", m.conflictZcdZcmt],
+  ];
 }
 
-/**
- * Canonical sort comparator for RISC-V extension names:
- * single-letter (I/E, M, A, F, D, Q, L, C, B, J, T, P, V, H) -> Z* -> S* -> X*.
- */
+function extensionGroup(name: string): number {
+  if (name.length === 1 && SINGLE_LETTER_ORDER.includes(name)) return 0;
+  if (name.startsWith("z")) return 1;
+  if (name.startsWith("ss") || name.startsWith("sv")) return 2;
+  if (name.startsWith("sh")) return 3;
+  if (name.startsWith("sm")) return 4;
+  if (name.startsWith("x")) return 5;
+  // UDB also catalogues items outside the ISA naming table, e.g. S and U.
+  return 6;
+}
+
+/** Apply the ISA name order to both -march strings and reference lists. */
 export function compareCanonicalExtOrder(a: string, b: string): number {
   const la = a.toLowerCase();
   const lb = b.toLowerCase();
   if (la === lb) return 0;
 
-  const groupOf = (s: string): number => {
-    if (s.length === 1) return 0;
-    if (s.startsWith("z")) return 1;
-    if (s.startsWith("s")) return 2;
-    if (s.startsWith("x")) return 3;
-    return 4;
-  };
-
-  const ga = groupOf(la);
-  const gb = groupOf(lb);
+  const ga = extensionGroup(la);
+  const gb = extensionGroup(lb);
   if (ga !== gb) return ga - gb;
 
   if (ga === 0) {
-    return singleLetterRank(la) - singleLetterRank(lb);
+    return SINGLE_LETTER_ORDER.indexOf(la) - SINGLE_LETTER_ORDER.indexOf(lb);
   }
   if (ga === 1) {
-    const subA = la[1] ?? "";
-    const subB = lb[1] ?? "";
-    const ra = Z_SUBGROUP_ORDER.indexOf(subA);
-    const rb = Z_SUBGROUP_ORDER.indexOf(subB);
-    const normRa = ra === -1 ? 99 : ra;
-    const normRb = rb === -1 ? 99 : rb;
-    if (normRa !== normRb) return normRa - normRb;
+    const rank = (s: string) => {
+      const index = Z_SUBGROUP_ORDER.indexOf(s[1]);
+      return index < 0 ? Z_SUBGROUP_ORDER.length : index;
+    };
+    const category = rank(la) - rank(lb);
+    if (category) return category;
   }
-  return la.localeCompare(lb);
+  return la < lb ? -1 : 1;
 }
 
 // ============================================================================
@@ -110,35 +110,43 @@ export interface RequirementEvalResult {
   notes: string[];
 }
 
-export function formatRequirementExpr(expr: ToolsRequirementExpr): string {
+export function formatRequirementExpr(
+  expr: ToolsRequirementExpr,
+  lang: ReadingLang = "zh",
+  locale: UiLocale = "zh",
+): string {
+  const m = getMessages(locale).codecs.isa;
   switch (expr.kind) {
     case "ext":
       return expr.version ? `${expr.name} (${expr.version})` : expr.name;
     case "xlen":
       return `RV${expr.xlen}`;
     case "allOf":
-      return `(${expr.items.map(formatRequirementExpr).join(" 且 ")})`;
+      return `(${expr.items.map((item) => formatRequirementExpr(item, lang, locale)).join(m.exprAnd)})`;
     case "anyOf":
-      return `(${expr.items.map(formatRequirementExpr).join(" 或 ")})`;
+      return `(${expr.items.map((item) => formatRequirementExpr(item, lang, locale)).join(m.exprOr)})`;
     case "oneOf":
-      return `仅满足其一(${expr.items.map(formatRequirementExpr).join(" / ")})`;
+      return m.exprOneOf(expr.items.map((item) => formatRequirementExpr(item, lang, locale)).join(" / "));
     case "not":
-      return `非 ${formatRequirementExpr(expr.item)}`;
+      return m.exprNot(formatRequirementExpr(expr.item, lang, locale));
     case "idl":
-      return expr.reason ?? expr.expr;
+      return (lang === "en" ? (expr.reason || expr.reason_zh) : (expr.reason_zh || expr.reason)) ?? expr.expr;
   }
 }
 
 export function evaluateRequirementExpr(
   expr: ToolsRequirementExpr,
   ctx: RequirementEvalContext,
+  lang: ReadingLang = "zh",
+  locale: UiLocale = "zh",
 ): RequirementEvalResult {
+  const m = getMessages(locale).codecs.isa;
   switch (expr.kind) {
     case "ext": {
       const ok = ctx.activeExts.has(expr.name.toLowerCase());
       return {
         satisfied: ok,
-        missingReasons: ok ? [] : [`缺少前置扩展 ${expr.name}`],
+        missingReasons: ok ? [] : [m.evalMissingExt(expr.name)],
         conflictReasons: [],
         notes: [],
       };
@@ -147,13 +155,13 @@ export function evaluateRequirementExpr(
       const ok = ctx.xlen === expr.xlen;
       return {
         satisfied: ok,
-        missingReasons: ok ? [] : [`要求 XLEN = RV${expr.xlen}（当前为 RV${ctx.xlen}）`],
+        missingReasons: ok ? [] : [m.evalMissingXlen(expr.xlen, ctx.xlen)],
         conflictReasons: [],
         notes: [],
       };
     }
     case "allOf": {
-      const results = expr.items.map((item) => evaluateRequirementExpr(item, ctx));
+      const results = expr.items.map((item) => evaluateRequirementExpr(item, ctx, lang, locale));
       return {
         satisfied: results.every((r) => r.satisfied),
         missingReasons: results.flatMap((r) => r.missingReasons),
@@ -162,19 +170,19 @@ export function evaluateRequirementExpr(
       };
     }
     case "anyOf": {
-      const results = expr.items.map((item) => evaluateRequirementExpr(item, ctx));
+      const results = expr.items.map((item) => evaluateRequirementExpr(item, ctx, lang, locale));
       const anySat = results.some((r) => r.satisfied);
       return {
         satisfied: anySat,
         missingReasons: anySat
           ? []
-          : [`需满足以下至少一项：${expr.items.map(formatRequirementExpr).join(" 或 ")}`],
+          : [m.evalMissingAnyOf(expr.items.map((item) => formatRequirementExpr(item, lang, locale)).join(m.exprOr))],
         conflictReasons: [],
         notes: results.flatMap((r) => r.notes),
       };
     }
     case "oneOf": {
-      const results = expr.items.map((item) => evaluateRequirementExpr(item, ctx));
+      const results = expr.items.map((item) => evaluateRequirementExpr(item, ctx, lang, locale));
       const satCount = results.filter((r) => r.satisfied).length;
       if (satCount === 1) {
         return {
@@ -188,7 +196,7 @@ export function evaluateRequirementExpr(
         return {
           satisfied: false,
           missingReasons: [
-            `需恰好满足其一：${expr.items.map(formatRequirementExpr).join(" / ")}`,
+            m.evalMissingOneOf(expr.items.map((item) => formatRequirementExpr(item, lang, locale)).join(" / ")),
           ],
           conflictReasons: [],
           notes: [],
@@ -198,18 +206,18 @@ export function evaluateRequirementExpr(
         satisfied: false,
         missingReasons: [],
         conflictReasons: [
-          `存在互斥项同时启用：${expr.items.map(formatRequirementExpr).join(" / ")}`,
+          m.evalConflictOneOf(expr.items.map((item) => formatRequirementExpr(item, lang, locale)).join(" / ")),
         ],
         notes: [],
       };
     }
     case "not": {
-      const inner = evaluateRequirementExpr(expr.item, ctx);
+      const inner = evaluateRequirementExpr(expr.item, ctx, lang, locale);
       if (inner.satisfied) {
         return {
           satisfied: false,
           missingReasons: [],
-          conflictReasons: [`与 ${formatRequirementExpr(expr.item)} 冲突`],
+          conflictReasons: [m.evalConflictNot(formatRequirementExpr(expr.item, lang, locale))],
           notes: [],
         };
       }
@@ -220,7 +228,7 @@ export function evaluateRequirementExpr(
         satisfied: true,
         missingReasons: [],
         conflictReasons: [],
-        notes: [expr.reason ?? expr.expr],
+        notes: [(lang === "en" ? (expr.reason || expr.reason_zh) : (expr.reason_zh || expr.reason)) ?? expr.expr],
       };
     }
   }
@@ -304,7 +312,13 @@ function canonicalizeExtName(rawName: string, catalogExtByLower: Map<string, Too
 /**
  * Parse, validate, canonicalize, and analyze a RISC-V `-march` string against UDB catalog data.
  */
-export function parseIsaString(input: string, catalog: ToolsCatalog): ParsedIsaResult {
+export function parseIsaString(
+  input: string,
+  catalog: ToolsCatalog,
+  locale: UiLocale = "zh",
+): ParsedIsaResult {
+  const m = getMessages(locale).codecs.isa;
+  const langForExpr: ReadingLang = locale === "en" ? "en" : "zh";
   const trimmed = input.trim();
   const lowerInput = trimmed.toLowerCase();
 
@@ -335,18 +349,18 @@ export function parseIsaString(input: string, catalog: ToolsCatalog): ParsedIsaR
   });
 
   if (!trimmed) {
-    return emptyFailure("请输入 RISC-V -march 架构字符串，例如 rv64gc 或 rv32imac_zba_zbb");
+    return emptyFailure(m.emptyInput);
   }
 
   const prefixMatch = /^rv(32|64)(.*)$/.exec(lowerInput);
   if (!prefixMatch) {
-    return emptyFailure(`无效的架构前缀 "${trimmed}"，必须以 rv32 或 rv64 开头`);
+    return emptyFailure(m.invalidPrefix(trimmed));
   }
 
   const xlen: ToolsXlen = prefixMatch[1] === "32" ? 32 : 64;
   const remainder = prefixMatch[2];
   if (!remainder) {
-    return emptyFailure(`缺少基础整数指令集，请在 rv${xlen} 后指定 i、e 或 g（例如 rv${xlen}i 或 rv${xlen}gc）`);
+    return emptyFailure(m.missingBaseAfterPrefix(xlen));
   }
 
   const diagnostics: IsaDiagnostic[] = [];
@@ -364,7 +378,7 @@ export function parseIsaString(input: string, catalog: ToolsCatalog): ParsedIsaR
       diagnostics.push({
         level: "warning",
         code: "invalid_token",
-        message: "检测到多余的连续下划线或末尾下划线",
+        message: m.extraUnderscore,
       });
       continue;
     }
@@ -374,12 +388,12 @@ export function parseIsaString(input: string, catalog: ToolsCatalog): ParsedIsaR
       (chunk.startsWith("z") || chunk.startsWith("s") || chunk.startsWith("x")) &&
       chunk.length > 1
     ) {
-      const m = /^([zsx][a-z0-9]*?)(?:(\d+)(?:p(\d+))?)?$/.exec(chunk);
-      if (!m || !m[1]) {
+      const parsedMulti = /^([zsx][a-z0-9]*?)(?:(\d+)(?:p(\d+))?)?$/.exec(chunk);
+      if (!parsedMulti || !parsedMulti[1]) {
         diagnostics.push({
           level: "error",
           code: "invalid_token",
-          message: `无法解析多字母扩展 "${chunk}"`,
+          message: m.invalidMultiExt(chunk),
         });
         continue;
       }
@@ -414,7 +428,7 @@ export function parseIsaString(input: string, catalog: ToolsCatalog): ParsedIsaR
         diagnostics.push({
           level: "error",
           code: "invalid_token",
-          message: `在 "${chunk}" 中遇到无法识别的字符 "${ch}"`,
+          message: m.unrecognizedChar(chunk, ch),
         });
         i++;
         continue;
@@ -430,7 +444,7 @@ export function parseIsaString(input: string, catalog: ToolsCatalog): ParsedIsaR
           level: "warning",
           code: "non_canonical_order",
           ext: extCore,
-          message: `多字母扩展 "${extCore}" 应使用下划线 "_" 分隔`,
+          message: m.missingUnderscore(extCore),
         });
         rawTokens.push({
           raw: rest,
@@ -456,7 +470,7 @@ export function parseIsaString(input: string, catalog: ToolsCatalog): ParsedIsaR
             level: "warning",
             code: "non_canonical_order",
             ext: "G",
-            message: `简写扩展 G 应紧跟在 rv${xlen} 之后（如 rv${xlen}g...）`,
+            message: m.gOrderWarning(xlen),
           });
         }
         for (const expanded of G_EXPANSION) {
@@ -491,7 +505,7 @@ export function parseIsaString(input: string, catalog: ToolsCatalog): ParsedIsaR
           level: "warning",
           code: "duplicate",
           ext: tok.name,
-          message: `扩展 ${tok.name} 重复指定`,
+          message: m.duplicateExt(tok.name),
         });
       }
       continue;
@@ -503,7 +517,7 @@ export function parseIsaString(input: string, catalog: ToolsCatalog): ParsedIsaR
   const hasI = explicitLowerSet.has("i");
   const hasE = explicitLowerSet.has("e");
   if (!hasI && !hasE) {
-    return emptyFailure(`架构字符串必须以基础整数指令集 I、E 或 G 开头（当前为 "${trimmed}"）`);
+    return emptyFailure(m.mustStartWithBase(trimmed));
   }
 
   const base: "I" | "E" = hasE && !hasI ? "E" : "I";
@@ -525,7 +539,7 @@ export function parseIsaString(input: string, catalog: ToolsCatalog): ParsedIsaR
     diagnostics.push({
       level: "warning",
       code: "non_canonical_order",
-      message: `扩展排列未遵循 RISC-V 规范顺序（单字母按 I/E-M-A-F-D-Q-L-C-B-V-H，多字母按 Z → S → X 字典序）`,
+      message: m.nonCanonicalOrder,
     });
   }
 
@@ -539,7 +553,7 @@ export function parseIsaString(input: string, catalog: ToolsCatalog): ParsedIsaR
         level: "info",
         code: "custom_ext",
         ext: name,
-        message: `检测到非标准自定义扩展 ${name}（以 X 开头）`,
+        message: m.customExtInfo(name),
       });
     } else if (lower !== "i" && lower !== "e") {
       unknownExts.push(name);
@@ -547,24 +561,143 @@ export function parseIsaString(input: string, catalog: ToolsCatalog): ParsedIsaR
         level: "warning",
         code: "unknown_ext",
         ext: name,
-        message: `扩展 ${name} 未在当前 UDB 目录中收录`,
+        message: m.unknownExtWarn(name),
       });
     }
   }
 
-  // Compute transitive closure of implied extensions
+  const effectiveLower = expandExtensions(explicitLowerSet, xlen, catalogExtByLower);
+  const impliedExts = [...effectiveLower]
+    .filter((k) => !explicitLowerSet.has(k))
+    .map((k) => canonicalizeExtName(k, catalogExtByLower))
+    .sort(compareCanonicalExtOrder);
+  const effectiveExts = [...effectiveLower]
+    .map((k) => canonicalizeExtName(k, catalogExtByLower))
+    .sort(compareCanonicalExtOrder);
+
+  // Evaluate full UDB requirements and detect missing deps & conflicts
+  const ctx: RequirementEvalContext = { xlen, activeExts: effectiveLower };
+  const missingDependencies: Array<{ ext: string; reason: string }> = [];
+  const conflicts: Array<{ ext: string; reason: string }> = [];
+  const conflictDedup = new Set<string>();
+
+  const pushConflict = (ext: string, reason: string) => {
+    const sig = `${ext.toLowerCase()}::${reason}`;
+    if (conflictDedup.has(sig)) return;
+    conflictDedup.add(sig);
+    conflicts.push({ ext, reason });
+    diagnostics.push({ level: "error", code: "conflict", ext, message: `${ext}: ${reason}` });
+  };
+
+  // Built-in architectural conflicts
+  for (const [a, b, reason] of getBuiltinConflicts(locale)) {
+    if (effectiveLower.has(a) && effectiveLower.has(b)) {
+      pushConflict(canonicalizeExtName(a, catalogExtByLower), reason);
+    }
+  }
+
+  // Zcf is RV32-only (fallback when catalog Zcf entry doesn't declare an explicit xlen requirement)
+  if (effectiveLower.has("zcf") && xlen === 64) {
+    const zcfExt = catalogExtByLower.get("zcf");
+    const hasCatalogXlenCheck = Boolean(
+      zcfExt?.requirements &&
+        !evaluateRequirementExpr(zcfExt.requirements, ctx, langForExpr, locale).satisfied,
+    );
+    if (!hasCatalogXlenCheck) {
+      missingDependencies.push({ ext: "Zcf", reason: m.zcfRv32OnlyReason });
+      diagnostics.push({
+        level: "error",
+        code: "xlen_mismatch",
+        ext: "Zcf",
+        message: m.zcfRv32OnlyDiag,
+      });
+    }
+  }
+
+  // UDB requirements & explicit conflicts per active extension
+  for (const extName of effectiveExts) {
+    const catExt = catalogExtByLower.get(extName.toLowerCase());
+    if (!catExt) continue;
+
+    for (const conflictTarget of catExt.conflicts) {
+      if (effectiveLower.has(conflictTarget.toLowerCase())) {
+        pushConflict(catExt.name, m.conflictWithExt(conflictTarget));
+      }
+    }
+
+    if (catExt.requirements) {
+      const res = evaluateRequirementExpr(catExt.requirements, ctx, langForExpr, locale);
+      for (const reason of res.missingReasons) {
+        missingDependencies.push({ ext: catExt.name, reason });
+        diagnostics.push({
+          level: "error",
+          code: reason.includes("XLEN") ? "xlen_mismatch" : "missing_dep",
+          ext: catExt.name,
+          message: `${catExt.name}: ${reason}`,
+        });
+      }
+      for (const reason of res.conflictReasons) {
+        pushConflict(catExt.name, reason);
+      }
+    }
+  }
+
+  // Build canonical `-march` string
+  const canonicalSingles: string[] = [];
+  const canonicalMultis: string[] = [];
+  for (const ext of [...explicitExts].sort(compareCanonicalExtOrder)) {
+    if (ext.length === 1) {
+      canonicalSingles.push(ext.toLowerCase());
+    } else {
+      canonicalMultis.push(ext.toLowerCase());
+    }
+  }
+  const canonicalString =
+    `rv${xlen}${canonicalSingles.join("")}` +
+    (canonicalMultis.length > 0 ? `_${canonicalMultis.join("_")}` : "");
+
+  const { enabledInstructionIds, enabledCsrIds } = enabledObjects(catalog, ctx);
+
+  const hasFatalError = diagnostics.some((d) => d.level === "error");
+
+  return {
+    ok: !hasFatalError,
+    input: trimmed,
+    xlen,
+    base,
+    usedGShortcut,
+    explicitExts: [...explicitExts].sort(compareCanonicalExtOrder),
+    impliedExts,
+    effectiveExts,
+    tokens: rawTokens,
+    canonicalString,
+    diagnostics,
+    missingDependencies,
+    conflicts,
+    unknownExts,
+    enabledInstructionIds,
+    enabledInstructionCount: enabledInstructionIds.length,
+    enabledCsrIds,
+    enabledCsrCount: enabledCsrIds.length,
+  };
+}
+
+/** Expand the same dependencies for a -march string and a Profile's mandatory extensions. */
+export function expandExtensions(
+  explicitLowerSet: ReadonlySet<string>,
+  xlen: ToolsXlen,
+  catalogExtByLower: ReadonlyMap<string, ToolsCatalogExt>,
+): Set<string> {
   const effectiveLower = new Set<string>(explicitLowerSet);
-  const impliedLower = new Set<string>();
 
   const addImplied = (extName: string): boolean => {
     const key = extName.toLowerCase();
     if (effectiveLower.has(key)) return false;
     effectiveLower.add(key);
-    impliedLower.add(key);
     return true;
   };
 
-  for (let round = 0; round < 16; round++) {
+  while (true) {
     let changed = false;
     for (const activeKey of [...effectiveLower]) {
       // Conditional C sub-extension implications
@@ -596,95 +729,11 @@ export function parseIsaString(input: string, catalog: ToolsCatalog): ParsedIsaR
     }
     if (!changed) break;
   }
+  return effectiveLower;
+}
 
-  const impliedExts = [...impliedLower]
-    .map((k) => canonicalizeExtName(k, catalogExtByLower))
-    .sort(compareCanonicalExtOrder);
-  const effectiveExts = [...effectiveLower]
-    .map((k) => canonicalizeExtName(k, catalogExtByLower))
-    .sort(compareCanonicalExtOrder);
-
-  // Evaluate full UDB requirements and detect missing deps & conflicts
-  const ctx: RequirementEvalContext = { xlen, activeExts: effectiveLower };
-  const missingDependencies: Array<{ ext: string; reason: string }> = [];
-  const conflicts: Array<{ ext: string; reason: string }> = [];
-  const conflictDedup = new Set<string>();
-
-  const pushConflict = (ext: string, reason: string) => {
-    const sig = `${ext.toLowerCase()}::${reason}`;
-    if (conflictDedup.has(sig)) return;
-    conflictDedup.add(sig);
-    conflicts.push({ ext, reason });
-    diagnostics.push({ level: "error", code: "conflict", ext, message: `${ext}: ${reason}` });
-  };
-
-  // Built-in architectural conflicts
-  for (const [a, b, reason] of BUILTIN_CONFLICTS) {
-    if (effectiveLower.has(a) && effectiveLower.has(b)) {
-      pushConflict(canonicalizeExtName(a, catalogExtByLower), reason);
-    }
-  }
-
-  // Zcf is RV32-only (fallback when catalog Zcf entry doesn't declare an explicit xlen requirement)
-  if (effectiveLower.has("zcf") && xlen === 64) {
-    const zcfExt = catalogExtByLower.get("zcf");
-    const hasCatalogXlenCheck = Boolean(
-      zcfExt?.requirements &&
-        !evaluateRequirementExpr(zcfExt.requirements, ctx).satisfied,
-    );
-    if (!hasCatalogXlenCheck) {
-      missingDependencies.push({ ext: "Zcf", reason: "Zcf 仅支持 RV32（RV64 中不可用）" });
-      diagnostics.push({
-        level: "error",
-        code: "xlen_mismatch",
-        ext: "Zcf",
-        message: "Zcf 仅支持 RV32，无法在 RV64 中启用",
-      });
-    }
-  }
-
-  // UDB requirements & explicit conflicts per active extension
-  for (const extName of effectiveExts) {
-    const catExt = catalogExtByLower.get(extName.toLowerCase());
-    if (!catExt) continue;
-
-    for (const conflictTarget of catExt.conflicts) {
-      if (effectiveLower.has(conflictTarget.toLowerCase())) {
-        pushConflict(catExt.name, `与扩展 ${conflictTarget} 冲突`);
-      }
-    }
-
-    if (catExt.requirements) {
-      const res = evaluateRequirementExpr(catExt.requirements, ctx);
-      for (const reason of res.missingReasons) {
-        missingDependencies.push({ ext: catExt.name, reason });
-        diagnostics.push({
-          level: "error",
-          code: reason.includes("XLEN") ? "xlen_mismatch" : "missing_dep",
-          ext: catExt.name,
-          message: `${catExt.name}: ${reason}`,
-        });
-      }
-      for (const reason of res.conflictReasons) {
-        pushConflict(catExt.name, reason);
-      }
-    }
-  }
-
-  // Build canonical `-march` string
-  const canonicalSingles: string[] = [];
-  const canonicalMultis: string[] = [];
-  for (const ext of [...explicitExts].sort(compareCanonicalExtOrder)) {
-    if (ext.length === 1) {
-      canonicalSingles.push(ext.toLowerCase());
-    } else {
-      canonicalMultis.push(ext.toLowerCase());
-    }
-  }
-  const canonicalString =
-    `rv${xlen}${canonicalSingles.join("")}` +
-    (canonicalMultis.length > 0 ? `_${canonicalMultis.join("_")}` : "");
-
+export function enabledObjects(catalog: ToolsCatalog, ctx: RequirementEvalContext) {
+  const { xlen, activeExts: effectiveLower } = ctx;
   // Count enabled instructions & CSRs
   const enabledInstructionIds: string[] = [];
   for (const inst of catalog.instructions) {
@@ -709,28 +758,7 @@ export function parseIsaString(input: string, catalog: ToolsCatalog): ParsedIsaR
     }
   }
 
-  const hasFatalError = diagnostics.some((d) => d.level === "error");
-
-  return {
-    ok: !hasFatalError,
-    input: trimmed,
-    xlen,
-    base,
-    usedGShortcut,
-    explicitExts: [...explicitExts].sort(compareCanonicalExtOrder),
-    impliedExts,
-    effectiveExts,
-    tokens: rawTokens,
-    canonicalString,
-    diagnostics,
-    missingDependencies,
-    conflicts,
-    unknownExts,
-    enabledInstructionIds,
-    enabledInstructionCount: enabledInstructionIds.length,
-    enabledCsrIds,
-    enabledCsrCount: enabledCsrIds.length,
-  };
+  return { enabledInstructionIds, enabledCsrIds };
 }
 
 // ============================================================================

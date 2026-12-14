@@ -1,4 +1,13 @@
 import { useCallback, useEffect, useState } from "react";
+import {
+  detectBrowserLocale,
+  getMessages,
+  resolveUiLocale,
+  type UiLang,
+  type UiLocale,
+} from "./i18n";
+
+export type { UiLang, UiLocale };
 
 /** How the bilingual text is laid out. */
 export type ReadingLang = "zh" | "parallel" | "interleave" | "en";
@@ -7,6 +16,7 @@ export type Theme = "system" | "light" | "dark";
 
 export interface ReaderSettings {
   lang: ReadingLang;
+  uiLang: UiLang;
   fontSize: FontSize;
   theme: Theme;
   /** Mark machine-translated / unreviewed paragraphs in the margin. */
@@ -19,6 +29,7 @@ export interface ReaderSettings {
 
 const DEFAULTS: ReaderSettings = {
   lang: "zh",
+  uiLang: "system",
   fontSize: "md",
   theme: "system",
   showStatus: true,
@@ -40,6 +51,7 @@ function load(): ReaderSettings {
 
 export function useReaderSettings() {
   const [settings, setSettings] = useState<ReaderSettings>(load);
+  const [browserLocale, setBrowserLocale] = useState<UiLocale>(() => detectBrowserLocale());
 
   useEffect(() => {
     try {
@@ -48,6 +60,22 @@ export function useReaderSettings() {
       // storage unavailable (private mode); settings stay in memory
     }
   }, [settings]);
+
+  useEffect(() => {
+    const onLangChange = () => setBrowserLocale(detectBrowserLocale());
+    window.addEventListener("languagechange", onLangChange);
+    return () => window.removeEventListener("languagechange", onLangChange);
+  }, []);
+
+  const locale = resolveUiLocale(settings.uiLang, browserLocale);
+
+  useEffect(() => {
+    document.documentElement.lang = locale === "en" ? "en" : "zh-CN";
+    const metaDesc = document.querySelector('meta[name="description"]');
+    if (metaDesc) {
+      metaDesc.setAttribute("content", getMessages(locale).app.metaDescription);
+    }
+  }, [locale]);
 
   // Theme: explicit choice or follow the OS.
   useEffect(() => {
@@ -77,5 +105,5 @@ export function useReaderSettings() {
     [],
   );
 
-  return { settings, update };
+  return { settings, update, locale };
 }

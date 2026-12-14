@@ -56,6 +56,18 @@
           if (tc) tc.setAttribute("content", "#141519");
         }
         if (s.fontSize) document.documentElement.dataset.fontSize = s.fontSize;
+        var uiLocale = s.uiLang === "zh" || s.uiLang === "en" ? s.uiLang : null;
+        if (!uiLocale) {
+          var langs = (navigator.languages && navigator.languages.length) ? navigator.languages : (navigator.language ? [navigator.language] : []);
+          uiLocale = "zh";
+          for (var j = 0; j < langs.length; j++) {
+            var tag = String(langs[j] || "").trim().toLowerCase();
+            if (!tag) continue;
+            uiLocale = (tag === "zh" || tag.indexOf("zh-") === 0) ? "zh" : "en";
+            break;
+          }
+        }
+        document.documentElement.lang = uiLocale === "en" ? "en" : "zh-CN";
       } catch (e) {}
     </script>
   </head>

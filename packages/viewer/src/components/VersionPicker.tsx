@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Check, ChevronDown, GitCommitHorizontal, Search, Tag, X } from "lucide-react";
 import type { SiteIndex, SiteSnapshot, VolumeId } from "../types";
+import { useI18n } from "../lib/i18n";
 import {
   formatDate,
   shortSha,
@@ -31,11 +32,12 @@ export const VersionPicker: React.FC<VersionPickerProps> = ({
   align = "right",
   prefix,
 }) => {
+  const { t } = useI18n();
   return (
     <Popover
       align={align}
-      ariaLabel="切换版本"
-      mobileTitle="切换版本"
+      ariaLabel={t.versionPicker.title}
+      mobileTitle={t.versionPicker.title}
       className="flex min-w-0 shrink"
       panelClassName="w-full sm:w-[24rem]"
       trigger={({ open, toggle }) => (
@@ -43,20 +45,20 @@ export const VersionPicker: React.FC<VersionPickerProps> = ({
           type="button"
           onClick={toggle}
           aria-expanded={open}
-          title="切换版本"
+          title={t.versionPicker.title}
           className={cx(
             "inline-flex max-w-full min-w-0 cursor-pointer items-center gap-1 overflow-hidden rounded-lg text-[13px] transition-colors sm:gap-1.5",
             variant === "pill"
-              ? "h-9 w-auto border border-[var(--line)] px-2 hover:border-[var(--line-strong)] hover:bg-[var(--bg-subtle)] active:bg-[var(--bg-subtle)] sm:h-8 sm:max-w-[15rem] sm:px-2.5"
+              ? "h-9 w-auto border border-[var(--line)] px-1 text-xs hover:border-[var(--line-strong)] hover:bg-[var(--bg-subtle)] active:bg-[var(--bg-subtle)] min-[400px]:px-2 sm:h-8 sm:max-w-[15rem] sm:px-2.5 sm:text-[13px]"
               : "px-1.5 py-1 font-medium text-[var(--fg)] hover:bg-[var(--bg-subtle)] active:bg-[var(--bg-subtle)] sm:max-w-[15rem] sm:py-0.5",
             open && "bg-[var(--bg-subtle)]",
           )}
         >
           {prefix && <span className="text-[var(--fg-faint)]">{prefix}</span>}
           {value.ratified_tag ? (
-            <Tag className="hidden h-3.5 w-3.5 shrink-0 text-[var(--add-line)] min-[380px]:block" />
+            <Tag className="hidden h-3.5 w-3.5 shrink-0 text-[var(--add-line)] min-[415px]:block" />
           ) : (
-            <GitCommitHorizontal className="hidden h-3.5 w-3.5 shrink-0 text-[var(--fg-faint)] min-[380px]:block" />
+            <GitCommitHorizontal className="hidden h-3.5 w-3.5 shrink-0 text-[var(--fg-faint)] min-[415px]:block" />
           )}
           <span className={cx("min-w-0 truncate", !value.ratified_tag && "font-mono")}>
             {snapshotLabel(value)}
@@ -64,6 +66,7 @@ export const VersionPicker: React.FC<VersionPickerProps> = ({
           <ChevronDown
             className={cx(
               "h-3.5 w-3.5 shrink-0 text-[var(--fg-faint)] transition-transform",
+              variant === "pill" && "max-[360px]:hidden",
               open && "rotate-180",
             )}
           />
@@ -93,6 +96,7 @@ const VersionList: React.FC<{
   chapterId?: string;
   onSelect: (s: SiteSnapshot) => void;
 }> = ({ index, value, volumeId, chapterId, onSelect }) => {
+  const { t } = useI18n();
   const ratified = useMemo(
     () => index.snapshots.filter((s) => s.ratified_tag).reverse(),
     [index],
@@ -140,9 +144,9 @@ const VersionList: React.FC<{
         <div className="flex rounded-lg bg-[var(--bg-subtle)] p-0.5 text-[13px]">
           {(
             [
-              ...(latest ? ([["latest", "最新"]] as const) : []),
-              ["ratified", `正式版 · ${ratified.length}`],
-              ["all", `全部提交 · ${index.snapshots.length}`],
+              ...(latest ? ([["latest", t.versionPicker.tabLatest]] as const) : []),
+              ["ratified", t.versionPicker.tabRatified(ratified.length)],
+              ["all", t.versionPicker.tabAll(index.snapshots.length)],
             ] as const
           ).map(([k, label]) => (
             <button
@@ -171,14 +175,14 @@ const VersionList: React.FC<{
                 autoCorrect="off"
                 autoCapitalize="none"
                 spellCheck={false}
-                placeholder="筛选版本…"
+                placeholder={t.versionPicker.filterPlaceholder}
                 className="min-w-0 flex-1 bg-transparent outline-none placeholder:text-[var(--fg-faint)]"
               />
               {query && (
                 <button
                   type="button"
                   onClick={() => setQuery("")}
-                  aria-label="清除筛选"
+                  aria-label={t.common.clearFilter}
                   className="cursor-pointer p-0.5 text-[var(--fg-faint)] active:text-[var(--fg)]"
                 >
                   <X className="h-3.5 w-3.5" />
@@ -193,7 +197,7 @@ const VersionList: React.FC<{
                   onChange={(e) => setOnlyChapter(e.target.checked)}
                   className="h-4 w-4 accent-[var(--accent)] sm:h-3.5 sm:w-3.5"
                 />
-                仅限本章变更
+                {t.versionPicker.onlyThisChapter}
               </label>
             )}
           </>
@@ -202,7 +206,7 @@ const VersionList: React.FC<{
 
       <ul className="scroll-quiet min-h-0 flex-1 overflow-y-auto overscroll-contain p-1.5">
         {shown.length === 0 && (
-          <li className="py-10 text-center text-xs text-[var(--fg-faint)]">没有匹配的版本</li>
+          <li className="py-10 text-center text-xs text-[var(--fg-faint)]">{t.versionPicker.noMatch}</li>
         )}
         {shown.map((s) => {
           const selected = s.sha === value.sha;
@@ -231,17 +235,17 @@ const VersionList: React.FC<{
                     <span className="text-[var(--fg-faint)]">{formatDate(s.date)}</span>
                     {isLatest && (
                       <span className="rounded bg-[var(--accent-soft)] px-1.5 text-[10.5px] font-medium text-[var(--accent-fg)]">
-                        最新
+                        {t.versionPicker.badgeLatest}
                       </span>
                     )}
                     {isDefault && (
                       <span className="rounded bg-[var(--bg-subtle)] px-1.5 text-[10.5px] text-[var(--fg-muted)]">
-                        默认
+                        {t.versionPicker.badgeDefault}
                       </span>
                     )}
                     <span className="ml-auto font-mono text-[10.5px] text-[var(--fg-faint)]">
                       {s.is_baseline ? (
-                        "基线"
+                        t.versionPicker.badgeBaseline
                       ) : (
                         <>
                           {s.diff.added > 0 && <span className="text-[var(--add-line)]">+{s.diff.added} </span>}
@@ -261,7 +265,7 @@ const VersionList: React.FC<{
         })}
         {list.length > shown.length && (
           <li className="py-2 text-center text-[11px] text-[var(--fg-faint)]">
-            还有 {list.length - shown.length} 个版本…
+            {t.versionPicker.moreVersions(list.length - shown.length)}
           </li>
         )}
       </ul>

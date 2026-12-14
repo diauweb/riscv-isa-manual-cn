@@ -11,16 +11,16 @@ import { DocBlock } from "../src/components/DocBlock";
 import type { RenderedUnit, ResolvedChapter } from "../src/types";
 
 describe("TOC volume & chapter normalization helpers", () => {
-  it("strips redundant book and volume prefixes from volume titles and derives short tab labels", () => {
+  it("returns canonical configured volume titles and short tab labels regardless of LLM translation variations", () => {
     const unpriv = {
       id: "unpriv" as const,
       title_en: "The RISC-V Instruction Set Manual, Volume I: Unprivileged Architecture",
-      title_zh: "RISC-V 指令集手册 第一卷：非特权级架构",
+      title_zh: "RISC-V 指令集手册，第 I 卷：非特权架构",
     };
     const priv = {
       id: "priv" as const,
       title_en: "The RISC-V Instruction Set Manual: Volume II: Privileged Architecture",
-      title_zh: "RISC-V 指令集手册 第二卷：特权级架构",
+      title_zh: "RISC-V 指令集手册，第 II 卷：特权体系结构",
     };
     const profiles = {
       id: "profiles" as const,
@@ -30,12 +30,12 @@ describe("TOC volume & chapter normalization helpers", () => {
     const debug = {
       id: "debug" as const,
       title_en: "Volume IV: Debug and Trace",
-      title_zh: "第四卷：调试与跟踪",
+      title_zh: "《RISC-V 指令集手册，第 IV 卷：调试与跟踪》",
     };
 
-    expect(cleanVolumeTitle(unpriv, "zh")).toBe("非特权级架构");
-    expect(cleanVolumeTitle(priv, "zh")).toBe("特权级架构");
-    expect(cleanVolumeTitle(profiles, "zh")).toBe("RISC-V 配置集");
+    expect(cleanVolumeTitle(unpriv, "zh")).toBe("非特权架构");
+    expect(cleanVolumeTitle(priv, "zh")).toBe("特权架构");
+    expect(cleanVolumeTitle(profiles, "zh")).toBe("配置集");
     expect(cleanVolumeTitle(debug, "zh")).toBe("调试与跟踪");
 
     expect(cleanVolumeTitle(unpriv, "en")).toBe("Unprivileged Architecture");
@@ -43,8 +43,8 @@ describe("TOC volume & chapter normalization helpers", () => {
     expect(cleanVolumeTitle(profiles, "en")).toBe("Profiles");
     expect(cleanVolumeTitle(debug, "en")).toBe("Debug and Trace");
 
-    expect(shortVolumeLabel(unpriv, "zh")).toBe("I · 非特权级");
-    expect(shortVolumeLabel(priv, "zh")).toBe("II · 特权级");
+    expect(shortVolumeLabel(unpriv, "zh")).toBe("I · 非特权");
+    expect(shortVolumeLabel(priv, "zh")).toBe("II · 特权");
     expect(shortVolumeLabel(profiles, "zh")).toBe("III · 配置集");
     expect(shortVolumeLabel(debug, "zh")).toBe("IV · 调试与跟踪");
 

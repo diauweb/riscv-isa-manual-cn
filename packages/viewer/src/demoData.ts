@@ -1,17 +1,18 @@
-import type {
-  AnchorIndex,
-  ChapterStructure,
-  ChapterUnitPack,
-  SearchEntry,
-  SiteIndex,
-  SiteTree,
-  SiteVolume,
-  ToolsCatalog,
-  ToolsCsrs,
-  ToolsInstDetails,
-  ToolsNormative,
-  UnitMeta,
-  UnitMetaShard,
+import {
+  VOLUME_META,
+  type AnchorIndex,
+  type ChapterStructure,
+  type ChapterUnitPack,
+  type SearchEntry,
+  type SiteIndex,
+  type SiteTree,
+  type SiteVolume,
+  type ToolsCatalog,
+  type ToolsCsrs,
+  type ToolsInstDetails,
+  type ToolsNormative,
+  type UnitMeta,
+  type UnitMetaShard,
 } from "./types";
 
 const SHA_V1 = "9f12c0a8b41e7d3055c12a8e4b0033d1f0987abc";
@@ -51,8 +52,8 @@ const UID_MSTATUS_CODE = "25000000000000000000000000000005";
 const VOLUMES_V1: SiteVolume[] = [
   {
     id: "unpriv",
-    title_en: "The RISC-V Instruction Set Manual, Volume I: Unprivileged Architecture",
-    title_zh: "RISC-V 指令集手册 第一卷：非特权级架构",
+    title_en: VOLUME_META.unpriv.full_title_en,
+    title_zh: VOLUME_META.unpriv.full_title_zh,
     chapters: [
       {
         id: "rv32i",
@@ -67,8 +68,8 @@ const VOLUMES_V1: SiteVolume[] = [
   },
   {
     id: "priv",
-    title_en: "The RISC-V Instruction Set Manual, Volume II: Privileged Architecture",
-    title_zh: "RISC-V 指令集手册 第二卷：特权级架构",
+    title_en: VOLUME_META.priv.full_title_en,
+    title_zh: VOLUME_META.priv.full_title_zh,
     chapters: [
       {
         id: "machine",
@@ -86,8 +87,8 @@ const VOLUMES_V1: SiteVolume[] = [
 const VOLUMES_V2: SiteVolume[] = [
   {
     id: "unpriv",
-    title_en: "The RISC-V Instruction Set Manual, Volume I: Unprivileged Architecture",
-    title_zh: "RISC-V 指令集手册 第一卷：非特权级架构",
+    title_en: VOLUME_META.unpriv.full_title_en,
+    title_zh: VOLUME_META.unpriv.full_title_zh,
     chapters: [
       {
         id: "rv32i",
@@ -103,8 +104,8 @@ const VOLUMES_V2: SiteVolume[] = [
   },
   {
     id: "priv",
-    title_en: "The RISC-V Instruction Set Manual, Volume II: Privileged Architecture",
-    title_zh: "RISC-V 指令集手册 第二卷：特权级架构",
+    title_en: VOLUME_META.priv.full_title_en,
+    title_zh: VOLUME_META.priv.full_title_zh,
     chapters: [
       {
         id: "machine",
@@ -858,6 +859,7 @@ export const DEMO_TOOLS_CATALOG: ToolsCatalog = {
       id: "addi",
       name: "addi",
       long_name: "Add immediate",
+      long_name_zh: "加立即数",
       exts: ["I"],
       defined_by: { kind: "ext", name: "I" },
       length: 32,
@@ -872,6 +874,7 @@ export const DEMO_TOOLS_CATALOG: ToolsCatalog = {
       id: "add",
       name: "add",
       long_name: "Add",
+      long_name_zh: "加法",
       exts: ["I"],
       defined_by: { kind: "ext", name: "I" },
       length: 32,
@@ -886,6 +889,7 @@ export const DEMO_TOOLS_CATALOG: ToolsCatalog = {
       id: "lw",
       name: "lw",
       long_name: "Load word",
+      long_name_zh: "加载字",
       exts: ["I"],
       defined_by: { kind: "ext", name: "I" },
       length: 32,
@@ -900,6 +904,7 @@ export const DEMO_TOOLS_CATALOG: ToolsCatalog = {
       id: "sw",
       name: "sw",
       long_name: "Store word",
+      long_name_zh: "存储字",
       exts: ["I"],
       defined_by: { kind: "ext", name: "I" },
       length: 32,
@@ -914,6 +919,7 @@ export const DEMO_TOOLS_CATALOG: ToolsCatalog = {
       id: "beq",
       name: "beq",
       long_name: "Branch if equal",
+      long_name_zh: "相等时分支",
       exts: ["I"],
       defined_by: { kind: "ext", name: "I" },
       length: 32,
@@ -928,6 +934,7 @@ export const DEMO_TOOLS_CATALOG: ToolsCatalog = {
       id: "jal",
       name: "jal",
       long_name: "Jump and link",
+      long_name_zh: "跳转并链接",
       exts: ["I"],
       defined_by: { kind: "ext", name: "I" },
       length: 32,
@@ -942,6 +949,7 @@ export const DEMO_TOOLS_CATALOG: ToolsCatalog = {
       id: "csrrw",
       name: "csrrw",
       long_name: "Atomic read/write CSR",
+      long_name_zh: "原子读/写 CSR",
       exts: ["Zicsr"],
       defined_by: { kind: "ext", name: "Zicsr" },
       length: 32,
@@ -956,6 +964,7 @@ export const DEMO_TOOLS_CATALOG: ToolsCatalog = {
       id: "mret",
       name: "mret",
       long_name: "Machine-mode exception return",
+      long_name_zh: "机器模式异常返回",
       exts: ["Sm"],
       defined_by: { kind: "ext", name: "Sm" },
       length: 32,
@@ -970,6 +979,7 @@ export const DEMO_TOOLS_CATALOG: ToolsCatalog = {
       id: "c.addi",
       name: "c.addi",
       long_name: "Add sign-extended 6-bit immediate (compressed)",
+      long_name_zh: "加符号扩展 6 位立即数（压缩）",
       exts: ["Zca", "C"],
       defined_by: { kind: "ext", name: "Zca" },
       length: 16,
@@ -984,6 +994,7 @@ export const DEMO_TOOLS_CATALOG: ToolsCatalog = {
       id: "c.lwsp",
       name: "c.lwsp",
       long_name: "Load word from stack pointer (compressed)",
+      long_name_zh: "从栈指针加载字（压缩）",
       exts: ["Zca", "C"],
       defined_by: { kind: "ext", name: "Zca" },
       length: 16,
@@ -1000,6 +1011,7 @@ export const DEMO_TOOLS_CATALOG: ToolsCatalog = {
       id: "mstatus",
       name: "mstatus",
       long_name: "Machine Status",
+      long_name_zh: "机器状态寄存器",
       address: 0x300,
       address_hex: "0x300",
       kind: "csr",
@@ -1015,6 +1027,7 @@ export const DEMO_TOOLS_CATALOG: ToolsCatalog = {
       id: "misa",
       name: "misa",
       long_name: "Machine ISA",
+      long_name_zh: "机器指令集架构寄存器",
       address: 0x301,
       address_hex: "0x301",
       kind: "csr",
@@ -1030,6 +1043,7 @@ export const DEMO_TOOLS_CATALOG: ToolsCatalog = {
       id: "mcause",
       name: "mcause",
       long_name: "Machine Trap Cause",
+      long_name_zh: "机器模式陷阱原因寄存器",
       address: 0x342,
       address_hex: "0x342",
       kind: "csr",
@@ -1045,6 +1059,7 @@ export const DEMO_TOOLS_CATALOG: ToolsCatalog = {
       id: "scause",
       name: "scause",
       long_name: "Supervisor Trap Cause",
+      long_name_zh: "监管模式陷阱原因寄存器",
       address: 0x142,
       address_hex: "0x142",
       kind: "csr",
@@ -1060,6 +1075,7 @@ export const DEMO_TOOLS_CATALOG: ToolsCatalog = {
       id: "satp",
       name: "satp",
       long_name: "Supervisor Address Translation and Protection",
+      long_name_zh: "监管模式地址转换与保护寄存器",
       address: 0x180,
       address_hex: "0x180",
       kind: "csr",
@@ -1075,6 +1091,7 @@ export const DEMO_TOOLS_CATALOG: ToolsCatalog = {
       id: "dcsr",
       name: "dcsr",
       long_name: "Debug Control and Status",
+      long_name_zh: "调试控制与状态寄存器",
       address: 0x7b0,
       address_hex: "0x7b0",
       kind: "debug_core",
@@ -1088,6 +1105,7 @@ export const DEMO_TOOLS_CATALOG: ToolsCatalog = {
       id: "dmcontrol",
       name: "dmcontrol",
       long_name: "Debug Module Control",
+      long_name_zh: "调试模块控制寄存器",
       address: 0x10,
       address_hex: "0x10",
       kind: "debug_dm",
@@ -1102,8 +1120,10 @@ export const DEMO_TOOLS_CATALOG: ToolsCatalog = {
     {
       name: "I",
       long_name: "Base Integer Instruction Set",
+      long_name_zh: "基础整数指令集",
       type: "unprivileged",
       description: "Base integer instruction set with 32 general-purpose registers.",
+      description_zh: "包含 32 个通用寄存器的基础整数指令集。",
       state: "ratified",
       version: "2.1",
       versions: [{ version: "2.1", state: "ratified" }],
@@ -1114,8 +1134,10 @@ export const DEMO_TOOLS_CATALOG: ToolsCatalog = {
     {
       name: "M",
       long_name: "Integer Multiplication and Division",
+      long_name_zh: "整数乘法与除法",
       type: "unprivileged",
       description: "Standard extension for integer multiplication and division.",
+      description_zh: "整数乘法与除法标准扩展。",
       state: "ratified",
       version: "2.0",
       versions: [{ version: "2.0", state: "ratified" }],
@@ -1125,8 +1147,10 @@ export const DEMO_TOOLS_CATALOG: ToolsCatalog = {
     {
       name: "A",
       long_name: "Atomic Instructions",
+      long_name_zh: "原子指令",
       type: "unprivileged",
       description: "Standard extension for atomic instructions (Zaamo + Zalrsc).",
+      description_zh: "原子指令标准扩展（Zaamo + Zalrsc）。",
       state: "ratified",
       version: "2.1",
       versions: [{ version: "2.1", state: "ratified" }],
@@ -1136,8 +1160,10 @@ export const DEMO_TOOLS_CATALOG: ToolsCatalog = {
     {
       name: "F",
       long_name: "Single-Precision Floating-Point",
+      long_name_zh: "单精度浮点",
       type: "unprivileged",
       description: "Standard extension for single-precision floating-point.",
+      description_zh: "单精度浮点标准扩展。",
       state: "ratified",
       version: "2.2",
       versions: [{ version: "2.2", state: "ratified" }],
@@ -1148,8 +1174,10 @@ export const DEMO_TOOLS_CATALOG: ToolsCatalog = {
     {
       name: "D",
       long_name: "Double-Precision Floating-Point",
+      long_name_zh: "双精度浮点",
       type: "unprivileged",
       description: "Standard extension for double-precision floating-point.",
+      description_zh: "双精度浮点标准扩展。",
       state: "ratified",
       version: "2.2",
       versions: [{ version: "2.2", state: "ratified" }],
@@ -1160,8 +1188,10 @@ export const DEMO_TOOLS_CATALOG: ToolsCatalog = {
     {
       name: "C",
       long_name: "Compressed Instructions",
+      long_name_zh: "压缩指令",
       type: "unprivileged",
       description: "Standard extension for 16-bit compressed instructions.",
+      description_zh: "16 位压缩指令标准扩展。",
       state: "ratified",
       version: "2.0",
       versions: [{ version: "2.0", state: "ratified" }],
@@ -1172,8 +1202,10 @@ export const DEMO_TOOLS_CATALOG: ToolsCatalog = {
     {
       name: "Zca",
       long_name: "Compressed Integer Instructions",
+      long_name_zh: "压缩整数指令",
       type: "unprivileged",
       description: "Compressed instructions excluding floating-point loads and stores.",
+      description_zh: "不含浮点加载与存储的压缩指令。",
       state: "ratified",
       version: "1.0",
       versions: [{ version: "1.0", state: "ratified" }],
@@ -1183,8 +1215,10 @@ export const DEMO_TOOLS_CATALOG: ToolsCatalog = {
     {
       name: "Zicsr",
       long_name: "Control and Status Register Instructions",
+      long_name_zh: "控制与状态寄存器指令",
       type: "unprivileged",
       description: "Instructions for accessing Control and Status Registers.",
+      description_zh: "用于访问控制与状态寄存器（CSR）的指令。",
       state: "ratified",
       version: "2.0",
       versions: [{ version: "2.0", state: "ratified" }],
@@ -1194,8 +1228,10 @@ export const DEMO_TOOLS_CATALOG: ToolsCatalog = {
     {
       name: "Zba",
       long_name: "Address Generation Bit Manipulation",
+      long_name_zh: "地址生成位操作",
       type: "unprivileged",
       description: "Bit manipulation instructions for address generation.",
+      description_zh: "用于地址生成的位操作指令。",
       state: "ratified",
       version: "1.0",
       versions: [{ version: "1.0", state: "ratified" }],
@@ -1205,8 +1241,10 @@ export const DEMO_TOOLS_CATALOG: ToolsCatalog = {
     {
       name: "Zbb",
       long_name: "Basic Bit Manipulation",
+      long_name_zh: "基础位操作",
       type: "unprivileged",
       description: "Basic bit-manipulation instructions.",
+      description_zh: "基础位操作指令。",
       state: "ratified",
       version: "1.0",
       versions: [{ version: "1.0", state: "ratified" }],
@@ -1216,8 +1254,10 @@ export const DEMO_TOOLS_CATALOG: ToolsCatalog = {
     {
       name: "B",
       long_name: "Bit Manipulation",
+      long_name_zh: "位操作",
       type: "unprivileged",
       description: "Shorthand combining Zba, Zbb, and Zbs.",
+      description_zh: "组合 Zba、Zbb 和 Zbs 的位操作简写扩展。",
       state: "ratified",
       version: "1.0",
       versions: [{ version: "1.0", state: "ratified" }],
@@ -1236,6 +1276,7 @@ export const DEMO_TOOLS_CATALOG: ToolsCatalog = {
     {
       name: "RVA20U64",
       long_name: "RVA20U64 Profile",
+      long_name_zh: "RVA20U64 架构规范（Profile）",
       marketing_name: "RVA20",
       release: "RVA20",
       base: 64,
@@ -1254,6 +1295,7 @@ export const DEMO_TOOLS_CATALOG: ToolsCatalog = {
     {
       name: "RVA22U64",
       long_name: "RVA22U64 Profile",
+      long_name_zh: "RVA22U64 架构规范（Profile）",
       marketing_name: "RVA22",
       release: "RVA22",
       base: 64,
@@ -1274,6 +1316,7 @@ export const DEMO_TOOLS_CATALOG: ToolsCatalog = {
     {
       name: "RVA23U64",
       long_name: "RVA23U64 Profile",
+      long_name_zh: "RVA23U64 架构规范（Profile）",
       marketing_name: "RVA23",
       release: "RVA23",
       base: 64,
@@ -1295,6 +1338,7 @@ export const DEMO_TOOLS_CATALOG: ToolsCatalog = {
     {
       name: "RVB23U64",
       long_name: "RVB23U64 Profile",
+      long_name_zh: "RVB23U64 架构规范（Profile）",
       marketing_name: "RVB23",
       release: "RVB23",
       base: 64,
@@ -1339,6 +1383,7 @@ export const DEMO_TOOLS_INST_DETAILS: ToolsInstDetails = {
         { name: "xd", location: "11-7" },
       ],
       description: "Adds the sign-extended 12-bit immediate to register xs1. Arithmetic overflow is ignored and the result is simply the low XLEN bits of the result.",
+      description_zh: "将符号扩展后的 12 位立即数加到寄存器 xs1 上。算术溢出将被忽略，结果取低 XLEN 位。",
       operation: "X[xd] = X[xs1] + $signed(imm);",
     },
     add: {
@@ -1350,6 +1395,7 @@ export const DEMO_TOOLS_INST_DETAILS: ToolsInstDetails = {
         { name: "xd", location: "11-7" },
       ],
       description: "Adds register xs1 and register xs2 and stores the result in xd. Overflow is ignored.",
+      description_zh: "将寄存器 xs1 与 xs2 相加并存入 xd，忽略算术溢出。",
       operation: "X[xd] = X[xs1] + X[xs2];",
     },
     lw: {
@@ -1361,6 +1407,7 @@ export const DEMO_TOOLS_INST_DETAILS: ToolsInstDetails = {
         { name: "xd", location: "11-7" },
       ],
       description: "Loads a 32-bit value from memory at address X[xs1] + sext(imm) and sign-extends it to XLEN bits before storing in xd.",
+      description_zh: "从内存地址 X[xs1] + sext(imm) 加载 32 位值，符号扩展至 XLEN 位后存入 xd。",
       operation: "XReg addr = X[xs1] + $signed(imm);\nX[xd] = sext(read_memory<32>(addr), 32);",
     },
     sw: {
@@ -1372,6 +1419,7 @@ export const DEMO_TOOLS_INST_DETAILS: ToolsInstDetails = {
         { name: "xs1", location: "19-15" },
       ],
       description: "Stores the least-significant 32 bits of register xs2 to memory at address X[xs1] + sext(imm).",
+      description_zh: "将寄存器 xs2 的最低 32 位存储到内存地址 X[xs1] + sext(imm)。",
       operation: "XReg addr = X[xs1] + $signed(imm);\nwrite_memory<32>(addr, X[xs2][31:0]);",
     },
     beq: {
@@ -1383,6 +1431,7 @@ export const DEMO_TOOLS_INST_DETAILS: ToolsInstDetails = {
         { name: "xs1", location: "19-15" },
       ],
       description: "Branches to PC + sext(imm) if registers xs1 and xs2 are equal.",
+      description_zh: "当寄存器 xs1 与 xs2 相等时，跳转至 PC + sext(imm)。",
       operation: "if (X[xs1] == X[xs2]) {\n  jump_halfword($pc + $signed(imm));\n}",
     },
     jal: {
@@ -1393,6 +1442,7 @@ export const DEMO_TOOLS_INST_DETAILS: ToolsInstDetails = {
         { name: "xd", location: "11-7" },
       ],
       description: "Jumps to PC + sext(imm) and writes the address of the following instruction (PC + 4) to xd.",
+      description_zh: "跳转至 PC + sext(imm)，并将下一条指令的地址（PC + 4）写入 xd。",
       operation: "X[xd] = $pc + 4;\njump_halfword($pc + $signed(imm));",
     },
     csrrw: {
@@ -1404,6 +1454,7 @@ export const DEMO_TOOLS_INST_DETAILS: ToolsInstDetails = {
         { name: "xd", location: "11-7" },
       ],
       description: "Atomically swaps values in the CSRs and integer registers.",
+      description_zh: "原子地交换 CSR 与整数寄存器中的值。",
       operation: "XReg t = csr_read(csr);\ncsr_write(csr, X[xs1]);\nX[xd] = t;",
     },
     mret: {
@@ -1411,6 +1462,7 @@ export const DEMO_TOOLS_INST_DETAILS: ToolsInstDetails = {
       name: "mret",
       variables: [],
       description: "Returns from a trap taken into M-mode, restoring privilege mode from mstatus.MPP and PC from mepc.",
+      description_zh: "从 M 模式陷阱返回，从 mstatus.MPP 恢复特权模式并从 mepc 恢复 PC。",
       operation: "set_mode(CSR[mstatus].MPP);\nCSR[mstatus].MIE = CSR[mstatus].MPIE;\nCSR[mstatus].MPIE = 1;\njump_halfword(CSR[mepc]);",
     },
     "c.addi": {
@@ -1421,6 +1473,7 @@ export const DEMO_TOOLS_INST_DETAILS: ToolsInstDetails = {
         { name: "xd", location: "11-7", not: [0] },
       ],
       description: "Adds the non-zero sign-extended 6-bit immediate to register xd and writes the result back to xd.",
+      description_zh: "将非零符号扩展 6 位立即数加到寄存器 xd，并将结果写回 xd。",
       operation: "X[xd] = X[xd] + $signed(imm);",
     },
     "c.lwsp": {
@@ -1431,6 +1484,7 @@ export const DEMO_TOOLS_INST_DETAILS: ToolsInstDetails = {
         { name: "xd", location: "11-7", not: [0] },
       ],
       description: "Loads a 32-bit value from memory at address sp + zero_ext(imm) and sign-extends it to XLEN bits into xd.",
+      description_zh: "从内存地址 sp + zero_ext(imm) 加载 32 位值并符号扩展至 XLEN 位后写入 xd。",
       operation: "X[xd] = sext(read_memory<32>(X[2] + imm), 32);",
     },
   },
@@ -1442,12 +1496,13 @@ export const DEMO_TOOLS_CSRS: ToolsCsrs = {
       id: "mstatus",
       name: "mstatus",
       description: "The mstatus register is an MXLEN-bit read/write register that keeps track of and controls the hart's current operating state.",
+      description_zh: "mstatus 寄存器是一个 MXLEN 位读写寄存器，用于跟踪并控制硬件线程当前的运行状态。",
       fields: [
-        { name: "SIE", location_rv32: "1", location_rv64: "1", type: "RW", reset_value: "0", description: "Supervisor Interrupt Enable" },
-        { name: "MIE", location_rv32: "3", location_rv64: "3", type: "RW", reset_value: "0", description: "Machine Interrupt Enable" },
-        { name: "SPIE", location_rv32: "5", location_rv64: "5", type: "RW", reset_value: "0", description: "Supervisor Previous Interrupt Enable" },
-        { name: "MPIE", location_rv32: "7", location_rv64: "7", type: "RW", reset_value: "0", description: "Machine Previous Interrupt Enable" },
-        { name: "SPP", location_rv32: "8", location_rv64: "8", type: "RW", reset_value: "0", description: "Supervisor Previous Privilege mode" },
+        { name: "SIE", location_rv32: "1", location_rv64: "1", type: "RW", reset_value: "0", description: "Supervisor Interrupt Enable", description_zh: "监管模式中断使能" },
+        { name: "MIE", location_rv32: "3", location_rv64: "3", type: "RW", reset_value: "0", description: "Machine Interrupt Enable", description_zh: "机器模式中断使能" },
+        { name: "SPIE", location_rv32: "5", location_rv64: "5", type: "RW", reset_value: "0", description: "Supervisor Previous Interrupt Enable", description_zh: "进入监管模式陷阱前的中断使能" },
+        { name: "MPIE", location_rv32: "7", location_rv64: "7", type: "RW", reset_value: "0", description: "Machine Previous Interrupt Enable", description_zh: "进入机器模式陷阱前的中断使能" },
+        { name: "SPP", location_rv32: "8", location_rv64: "8", type: "RW", reset_value: "0", description: "Supervisor Previous Privilege mode", description_zh: "进入监管模式陷阱前的特权模式" },
         {
           name: "MPP",
           location_rv32: "12-11",
@@ -1455,10 +1510,11 @@ export const DEMO_TOOLS_CSRS: ToolsCsrs = {
           type: "WARL",
           reset_value: "0",
           description: "Machine Previous Privilege mode",
+          description_zh: "进入机器模式陷阱前的特权模式",
           values: [
-            { value: "0", name: "U", description: "User mode" },
-            { value: "1", name: "S", description: "Supervisor mode" },
-            { value: "3", name: "M", description: "Machine mode" },
+            { value: "0", name: "U", description: "User mode", description_zh: "用户模式" },
+            { value: "1", name: "S", description: "Supervisor mode", description_zh: "监管模式" },
+            { value: "3", name: "M", description: "Machine mode", description_zh: "机器模式" },
           ],
         },
         {
@@ -1468,6 +1524,7 @@ export const DEMO_TOOLS_CSRS: ToolsCsrs = {
           type: "WARL",
           reset_value: "0",
           description: "Floating-point unit status",
+          description_zh: "浮点单元状态",
           values: [
             { value: "0", name: "Off" },
             { value: "1", name: "Initial" },
@@ -1475,15 +1532,16 @@ export const DEMO_TOOLS_CSRS: ToolsCsrs = {
             { value: "3", name: "Dirty" },
           ],
         },
-        { name: "MPRV", location_rv32: "17", location_rv64: "17", type: "RW", reset_value: "0", description: "Modify PRiVilege for loads and stores" },
-        { name: "TSR", location_rv32: "22", location_rv64: "22", type: "RW", reset_value: "0", description: "Trap SRET" },
-        { name: "SD", location_rv32: "31", location_rv64: "63", type: "RO", reset_value: "0", description: "State Dirty summary bit" },
+        { name: "MPRV", location_rv32: "17", location_rv64: "17", type: "RW", reset_value: "0", description: "Modify PRiVilege for loads and stores", description_zh: "修改访存指令的有效特权级" },
+        { name: "TSR", location_rv32: "22", location_rv64: "22", type: "RW", reset_value: "0", description: "Trap SRET", description_zh: "拦截 SRET 指令" },
+        { name: "SD", location_rv32: "31", location_rv64: "63", type: "RO", reset_value: "0", description: "State Dirty summary bit", description_zh: "状态脏位汇总位" },
       ],
     },
     misa: {
       id: "misa",
       name: "misa",
       description: "The misa CSR reports the ISA supported by the hart.",
+      description_zh: "misa CSR 用于报告当前硬件线程支持的指令集架构。",
       fields: [
         { name: "Extensions", location_rv32: "25-0", location_rv64: "25-0", type: "WARL", description: "Encodes standard single-letter ISA extensions A-Z." },
         {
@@ -1504,6 +1562,7 @@ export const DEMO_TOOLS_CSRS: ToolsCsrs = {
       id: "mcause",
       name: "mcause",
       description: "The mcause register indicates the event that caused the trap into M-mode.",
+      description_zh: "mcause 寄存器用于指示触发进入 M 模式陷阱的事件。",
       fields: [
         { name: "CODE", location_rv32: "30-0", location_rv64: "62-0", type: "WLRL", description: "Exception / interrupt cause code" },
         { name: "INT", location_rv32: "31", location_rv64: "63", type: "RW", description: "1 if the trap was caused by an interrupt" },
@@ -1513,6 +1572,7 @@ export const DEMO_TOOLS_CSRS: ToolsCsrs = {
       id: "scause",
       name: "scause",
       description: "The scause register indicates the event that caused the trap into S-mode.",
+      description_zh: "scause 寄存器用于指示触发进入 S 模式陷阱的事件。",
       fields: [
         { name: "CODE", location_rv32: "30-0", location_rv64: "62-0", type: "WLRL", description: "Exception / interrupt cause code" },
         { name: "INT", location_rv32: "31", location_rv64: "63", type: "RW", description: "1 if the trap was caused by an interrupt" },
@@ -1522,6 +1582,7 @@ export const DEMO_TOOLS_CSRS: ToolsCsrs = {
       id: "satp",
       name: "satp",
       description: "Controls supervisor-mode address translation and protection.",
+      description_zh: "控制监管模式的地址转换与保护。",
       fields: [
         { name: "PPN", location_rv32: "21-0", location_rv64: "43-0", type: "RW", description: "Physical page number of root page table" },
         { name: "ASID", location_rv32: "30-22", location_rv64: "59-44", type: "WARL", description: "Address space identifier" },
@@ -1545,6 +1606,7 @@ export const DEMO_TOOLS_CSRS: ToolsCsrs = {
       id: "dcsr",
       name: "dcsr",
       description: "Debug Control and Status core register.",
+      description_zh: "调试控制与状态核心寄存器。",
       fields: [
         { name: "prv", location_rv32: "1-0", location_rv64: "1-0", type: "WARL", reset_value: "3", description: "Privilege level when Debug Mode was entered" },
         { name: "step", location_rv32: "2", location_rv64: "2", type: "RW", reset_value: "0", description: "Single-step execution in normal mode" },
@@ -1557,6 +1619,7 @@ export const DEMO_TOOLS_CSRS: ToolsCsrs = {
       id: "dmcontrol",
       name: "dmcontrol",
       description: "Debug Module Control register (DMI address 0x10).",
+      description_zh: "调试模块控制寄存器（DMI 地址 0x10）。",
       fields: [
         { name: "dmactive", location_rv32: "0", location_rv64: "0", type: "RW", reset_value: "0", description: "Debug Module active / reset control" },
         { name: "ndmreset", location_rv32: "1", location_rv64: "1", type: "RW", reset_value: "0", description: "Non-debug module system reset" },
@@ -1629,7 +1692,9 @@ export const DEMO_TOOLS_NORMATIVE: ToolsNormative = {
     {
       name: "MXLEN",
       long_name: "Machine-mode XLEN",
+      long_name_zh: "机器模式 XLEN",
       description: "Native base integer register width in M-mode (32 or 64 bits).",
+      description_zh: "M 模式下原生基础整数寄存器位宽（32 或 64 位）。",
       exts: ["Sm"],
       schema_type: "integer",
       schema_summary: "enum: 32 | 64",
@@ -1638,7 +1703,9 @@ export const DEMO_TOOLS_NORMATIVE: ToolsNormative = {
     {
       name: "PHYS_ADDR_WIDTH",
       long_name: "Physical Address Width",
+      long_name_zh: "物理地址位宽",
       description: "Number of implemented physical address bits supported by the hart.",
+      description_zh: "硬件线程所支持实现的物理地址位数。",
       exts: ["Sm"],
       schema_type: "integer",
       schema_summary: "integer [32..56]",
@@ -1646,7 +1713,9 @@ export const DEMO_TOOLS_NORMATIVE: ToolsNormative = {
     {
       name: "MISALIGNED_LDST",
       long_name: "Hardware Misaligned Load/Store Support",
+      long_name_zh: "硬件非对齐访存支持",
       description: "Whether the implementation handles misaligned loads and stores natively in hardware without trapping.",
+      description_zh: "实现是否在硬件层面原生处理非对齐加载与存储而不触发陷阱。",
       exts: ["I"],
       schema_type: "boolean",
       schema_summary: "boolean",

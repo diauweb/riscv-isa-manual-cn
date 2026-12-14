@@ -1,4 +1,6 @@
 import React, { useMemo, useState } from "react";
+import { useI18n } from "../../lib/i18n";
+import { useMediaQuery } from "../../lib/scroll";
 import { cx } from "../ui";
 
 export type BitSegmentKind =
@@ -267,8 +269,9 @@ export const BitRuler: React.FC<BitRulerProps> = ({
   showBitRow = true,
   compact = false,
   className,
-  ariaLabel = "位域标尺",
+  ariaLabel,
 }) => {
+  const { t } = useI18n();
   const [internalHover, setInternalHover] = useState<string | null>(null);
   const activeHover = hoveredId !== undefined ? hoveredId : internalHover;
 
@@ -286,23 +289,18 @@ export const BitRuler: React.FC<BitRulerProps> = ({
     return BigInt(value >>> 0);
   }, [value]);
 
-  const rows = useMemo<Array<{ msb: number; lsb: number; label?: string }>>(() => {
-    if (width === 64) {
-      return [
-        { msb: 63, lsb: 32, label: "高位 63..32" },
-        { msb: 31, lsb: 0, label: "低位 31..0" },
-      ];
-    }
-    if (width === 16) {
-      return [{ msb: 15, lsb: 0 }];
-    }
-    return [{ msb: 31, lsb: 0 }];
-  }, [width]);
+  const narrow = useMediaQuery("(max-width: 767px)");
+  const rowWidth = narrow || width === 16 ? 16 : 32;
+  const rows = useMemo(() => Array.from({ length: width / rowWidth }, (_, index) => {
+    const msb = width - 1 - index * rowWidth;
+    const lsb = msb + 1 - rowWidth;
+    return { msb, lsb, label: width > rowWidth ? t.bitRuler.rowBitsLabel(msb, lsb) : undefined };
+  }), [rowWidth, width, t]);
 
   return (
     <div
       role="region"
-      aria-label={ariaLabel}
+      aria-label={ariaLabel ?? t.bitRuler.defaultAriaLabel}
       className={cx("w-full space-y-3", className)}
     >
       {rows.map((row) => {
@@ -317,14 +315,7 @@ export const BitRuler: React.FC<BitRulerProps> = ({
           }
         }
 
-        const minWidthClass =
-          rowCols <= 16
-            ? compact
-              ? "min-w-[280px]"
-              : "min-w-[340px]"
-            : compact
-              ? "min-w-[520px]"
-              : "min-w-[640px]";
+        const minWidthClass = rowCols === 16 ? "min-w-[248px]" : "min-w-[520px]";
 
         return (
           <div key={`${row.msb}-${row.lsb}`} className="space-y-1">
@@ -334,9 +325,9 @@ export const BitRuler: React.FC<BitRulerProps> = ({
                 {valueBigInt !== undefined && (
                   <span className="font-mono tabular-nums">
                     0x
-                    {((valueBigInt >> BigInt(row.lsb)) & 0xffffffffn)
+                    {((valueBigInt >> BigInt(row.lsb)) & ((1n << BigInt(rowWidth)) - 1n))
                       .toString(16)
-                      .padStart(8, "0")}
+                      .padStart(rowWidth / 4, "0")}
                   </span>
                 )}
               </div>
@@ -366,7 +357,7 @@ export const BitRuler: React.FC<BitRulerProps> = ({
 
                 {/* Named field segments */}
                 <div
-                  className="grid gap-1"
+                  className="grid gap-0.5 sm:gap-1"
                   style={{ gridTemplateColumns: `repeat(${rowCols}, minmax(0, 1fr))` }}
                 >
                   {slices.map((slice) => {
@@ -376,6 +367,7 @@ export const BitRuler: React.FC<BitRulerProps> = ({
                     const selected = isSegmentHighlighted(seg, selectedId);
                     const hovered = isSegmentHighlighted(seg, activeHover);
                     const highlighted = selected || hovered;
+                    const vertical = !compact && slice.span === 1 && (seg?.label.length ?? 0) > 2;
                     const interactive = Boolean(
                       seg && (seg.clickable !== false) && (onSelectSegment || onToggleBit),
                     );
@@ -387,17 +379,17 @@ export const BitRuler: React.FC<BitRulerProps> = ({
                         : undefined);
 
                     const rangeText =
-                      slice.msb === slice.lsb ? `bit ${slice.msb}` : `bits ${slice.msb}:${slice.lsb}`;
+                      slice.msb === slice.lsb ? t.bitRuler.bitSingle(slice.msb) : t.bitRuler.bitRange(slice.msb, slice.lsb);
                     const tooltip = seg
                       ? [
                           `${seg.label} (${rangeText})`,
-                          seg.sublabel ? `值/类型: ${seg.sublabel}` : undefined,
-                          sliceBits ? `二进制: 0b${sliceBits}` : undefined,
+                          seg.sublabel ? t.bitRuler.valueTypeTooltip(seg.sublabel) : undefined,
+                          sliceBits ? t.bitRuler.binaryTooltip(sliceBits) : undefined,
                           seg.description,
                         ]
                           .filter(Boolean)
                           .join(" · ")
-                      : `保留位 (${rangeText})`;
+                      : t.bitRuler.reservedTooltip(rangeText);
 
                     const handleClick = () => {
                       if (!seg) return;
@@ -416,6 +408,7 @@ export const BitRuler: React.FC<BitRulerProps> = ({
                         type={interactive ? "button" : undefined}
                         style={{ gridColumn: `span ${slice.span} / span ${slice.span}` }}
                         title={tooltip}
+                        aria-label={interactive ? tooltip : undefined}
                         onMouseEnter={seg ? () => setHover(segmentMatchKey(seg)) : undefined}
                         onMouseLeave={seg ? () => setHover(null) : undefined}
                         onClick={interactive ? handleClick : undefined}
@@ -423,7 +416,8 @@ export const BitRuler: React.FC<BitRulerProps> = ({
                         data-segment-group={seg?.groupId}
                         data-active={highlighted ? "true" : undefined}
                         className={cx(
-                          "group flex min-w-0 flex-col items-center justify-center overflow-hidden rounded-md border px-1 text-center transition-all",
+                          "group flex min-w-0 flex-col items-center justify-center overflow-hidden rounded-md border text-center transition-colors",
+                          slice.span === 1 ? "px-0" : "px-0.5",
                           compact ? "min-h-10 py-1" : "min-h-12 py-1.5",
                           highlighted ? palette.active : palette.base,
                           selected && "ring-2 ring-[var(--accent)]/45 ring-offset-1 ring-offset-[var(--bg)]",
@@ -434,6 +428,7 @@ export const BitRuler: React.FC<BitRulerProps> = ({
                         <span
                           className={cx(
                             "max-w-full truncate font-mono font-semibold leading-tight",
+                            vertical && "max-h-16 rotate-180 [writing-mode:vertical-rl]",
                             compact ? "text-[10.5px]" : slice.span <= 1 ? "text-[10px]" : "text-[11.5px]",
                           )}
                         >
@@ -476,8 +471,8 @@ export const BitRuler: React.FC<BitRulerProps> = ({
                             onClick={() => onToggleBit?.(bitIdx)}
                             onMouseEnter={owner ? () => setHover(segmentMatchKey(owner)) : undefined}
                             onMouseLeave={owner ? () => setHover(null) : undefined}
-                            title={`点击翻转 bit ${bitIdx}${owner ? ` (${owner.label})` : ""}，当前值 ${bitVal}`}
-                            aria-label={`翻转位 ${bitIdx}，当前值 ${bitVal}`}
+                            title={t.bitRuler.toggleBitTitle(bitIdx, owner?.label, bitVal)}
+                            aria-label={t.bitRuler.toggleBitAria(bitIdx, bitVal)}
                             aria-pressed={bitVal === 1}
                             className={cx(
                               "flex h-6 cursor-pointer items-center justify-center rounded-[3px] border font-mono text-[11px] leading-none tabular-nums transition-colors",

@@ -7,6 +7,7 @@ import type {
   ToolsXlen,
 } from "@riscv-cn/schema";
 import type { BitSegment, BitSegmentKind } from "../../components/tools/BitRuler";
+import { getMessages, type UiLocale } from "../i18n";
 import { parseBitLocation, type BitLocationSlice } from "./instCodec";
 
 // ============================================================================
@@ -25,14 +26,19 @@ export function widthMask(width: 32 | 64): bigint {
  * Parse a hex (`0x...`), binary (`0b...`), or decimal unsigned integer into a BigInt,
  * checking against the target 32-bit or 64-bit register width.
  */
-export function parseHexBigInt(raw: string, width: 32 | 64 = 64): ParseBigIntResult {
+export function parseHexBigInt(
+  raw: string,
+  width: 32 | 64 = 64,
+  locale: UiLocale = "zh",
+): ParseBigIntResult {
+  const m = getMessages(locale).codecs.csr;
   const cleaned = raw.trim().replace(/[_\s]/g, "");
   if (!cleaned) {
     return { ok: true, value: 0n, clamped: false };
   }
 
   if (cleaned.startsWith("-")) {
-    return { ok: false, error: "寄存器数值不能为负数，请输入非负十六进制、二进制或十进制值" };
+    return { ok: false, error: m.negativeError };
   }
 
   let parsed: bigint;
@@ -47,10 +53,10 @@ export function parseHexBigInt(raw: string, width: 32 | 64 = 64): ParseBigIntRes
       // Bare hex containing a-f
       parsed = BigInt(`0x${cleaned}`);
     } else {
-      return { ok: false, error: `无法解析寄存器数值 "${raw.trim()}"，支持 0x 十六进制、0b 二进制或十进制` };
+      return { ok: false, error: m.parseError(raw.trim()) };
     }
   } catch {
-    return { ok: false, error: `无效的数值格式 "${raw.trim()}"` };
+    return { ok: false, error: m.invalidFormatError(raw.trim()) };
   }
 
   const max = widthMask(width);
@@ -102,41 +108,50 @@ export function csrAccessSegmentKind(type: string, reserved?: boolean): BitSegme
   return "csr";
 }
 
-export function csrAccessLabelZh(type: string, reserved?: boolean): string {
-  if (reserved) return "保留位";
+export function csrAccessLabel(
+  type: string,
+  reserved?: boolean,
+  locale: UiLocale = "zh",
+): string {
+  const m = getMessages(locale).codecs.csr;
+  if (reserved) return m.accessReserved;
   const upper = type.toUpperCase();
   switch (upper) {
     case "RW":
     case "R/W":
-      return "可读可写 (RW)";
+      return m.accessRw;
     case "RO":
     case "R":
-      return "只读 (RO)";
+      return m.accessRo;
     case "RO-H":
-      return "只读（硬件更新）";
+      return m.accessRoH;
     case "RW-H":
-      return "可读可写（硬件更新）";
+      return m.accessRwH;
     case "RW-R":
-      return "可读可写（范围受限）";
+      return m.accessRwR;
     case "RW-RH":
-      return "可读可写（受限/硬件更新）";
+      return m.accessRwRH;
     case "WARL":
-      return "WARL（写任意值读合法值）";
+      return m.accessWarl;
     case "WLRL":
-      return "WLRL（写合法值读合法值）";
+      return m.accessWlrl;
     case "WPRI":
-      return "WPRI（保留：写保读忽）";
+      return m.accessWpri;
     case "WARZ":
-      return "WARZ（写任意值读 0）";
+      return m.accessWarz;
     case "W1":
-      return "写 1 触发 (W1)";
+      return m.accessW1;
     case "R/W1C":
-      return "读/写 1 清零 (R/W1C)";
+      return m.accessRw1c;
     case "DYNAMIC":
-      return "动态权限（视配置/特权级）";
+      return m.accessDynamic;
     default:
       return type;
   }
+}
+
+export function csrAccessLabelZh(type: string, reserved?: boolean): string {
+  return csrAccessLabel(type, reserved, "zh");
 }
 
 export interface ExtractedCsrField {
@@ -152,6 +167,7 @@ export interface ExtractedCsrField {
   binValue: string;
   matchedEnum?: ToolsCsrFieldValue;
   accessKind: BitSegmentKind;
+  accessLabel: string;
   accessLabelZh: string;
   readOnly: boolean;
 }
@@ -170,6 +186,87 @@ function parseEnumBigInt(v: string): bigint | null {
   return res.ok ? res.value : null;
 }
 
+function cleanInlineAdocText(text: string): string {
+  return text
+    .replace(/(?:latexmath|stem):\[\$?([\s\S]*?)\$?\]/g, (_m, math: string) =>
+      math
+        .replace(/\\infty\b/g, "∞")
+        .replace(/\\times\b/g, "×")
+        .replace(/\\le(?:q)?\b/g, "≤")
+        .replace(/\\ge(?:q)?\b/g, "≥")
+        .replace(/\\ne(?:q)?\b/g, "≠")
+        .replace(/\\[A-Za-z]+\b/g, "")
+        .replace(/[{}]/g, ""),
+    )
+    .replace(/(?:<<|&lt;&lt;)([^>,&\n]+?)(?:\s*,\s*([^>&\n]+?))?(?:>>|&gt;&gt;)/g, (_m, id: string, label?: string) =>
+      (label ?? id).trim(),
+    )
+    .replace(/\bxref:[^\[]*\[([^\]]*)\]/g, "$1")
+    .replace(/\[[^\]]+\]#([^#]*)#/g, "$1")
+    .replace(/`([^`]*)`/g, "$1")
+    .replace(/\*\*([^*]+)\*\*/g, "$1")
+    .replace(/__([^_]+)__/g, "$1")
+    .replace(/(^|[\s(])_([^_\n]+)_(?=[\s).,;:!?]|$)/g, "$1$2")
+    .replace(/<\/?[A-Za-z][^>]*>/g, "")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&amp;/g, "&")
+    .replace(/\s*(?:--\s*)?TODO\s*$/i, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+/**
+ * Extracts a concise first-paragraph plain-text summary suitable for native `title` tooltips
+ * and compact previews, stripping raw AsciiDoc `!===` / `|===` tables, block attributes, and macros.
+ */
+export function summarizeAdocTooltip(raw?: string, maxChars = 160): string | undefined {
+  if (!raw) return undefined;
+  const lines = raw.replace(/\r\n?/g, "\n").split("\n");
+  const proseLines: string[] = [];
+
+  for (const rawLine of lines) {
+    // Strip XML-collapsed inline tables or admonition blocks trailing on the same line
+    const withoutCollapsedBlocks = rawLine
+      .replace(/(?<=^|\s)(?:\[\[[A-Za-z0-9_.:-]+\]\]\s+)?(?:\.[^\n\[]+?\.\s+)?\[%[^\]]*\]\s+[|!]===\s+[\s\S]*$/, "")
+      .replace(/(?<=^|\s)\[(?:NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]\s+====\s+[\s\S]*$/, "");
+    const trimmed = withoutCollapsedBlocks.trim();
+
+    if (!trimmed) {
+      if (proseLines.length > 0) break;
+      continue;
+    }
+
+    if (
+      /^(?:[|!,;:]=|={4,}|-{4,}|\.{4,}|<<<)/.test(trimmed) ||
+      trimmed === "|===" ||
+      trimmed === "!===" ||
+      /^include::[^\[]+\[[^\]]*\]$/.test(trimmed) ||
+      /^\[\[[A-Za-z0-9_.:-]+(?:\s*,[^\]]*)?\]\]$/.test(trimmed) ||
+      /^\[[^\]]+\]$/.test(trimmed) ||
+      /^\.[A-Za-z0-9"`]/.test(trimmed) ||
+      /^(?:!|\||(?:\d+|\.\d+|\d+\.\d+)[+*][^\s!|]*[!|])/.test(trimmed)
+    ) {
+      if (proseLines.length > 0) break;
+      if (trimmed === "|===" || trimmed === "!===") break;
+      continue;
+    }
+
+    const cleanedLine = trimmed.replace(/^=+\s+/, "").replace(/^[*+-]\s+/, "");
+    if (cleanedLine) {
+      proseLines.push(cleanedLine);
+    }
+  }
+
+  const plain = cleanInlineAdocText(proseLines.join(" "));
+  if (!plain) return undefined;
+  if (plain.length <= maxChars) return plain;
+  const slice = plain.slice(0, maxChars);
+  const lastSpace = slice.lastIndexOf(" ");
+  const cut = lastSpace >= Math.floor(maxChars * 0.6) ? slice.slice(0, lastSpace) : slice;
+  return `${cut.replace(/[,;:\s]+$/, "")}…`;
+}
+
 /**
  * Extract all active bitfields for a CSR / Debug register at the given XLEN (32 or 64)
  * using BigInt arithmetic (safe for bits 32..63).
@@ -179,6 +276,7 @@ export function extractCsrFields(
   xlen: ToolsXlen,
   detail: ToolsCsrDetail,
   csr?: Pick<ToolsCatalogCsr, "length" | "writable">,
+  locale: UiLocale = "zh",
 ): ExtractedCsrState {
   const width: 32 | 64 = csr ? resolveCsrWidth(csr, xlen) : xlen;
   const value = rawValue & widthMask(width);
@@ -217,7 +315,8 @@ export function extractCsrFields(
       return parsed !== null && parsed === fieldVal;
     });
     const accessKind = csrAccessSegmentKind(field.type, field.reserved);
-    const accessLabelZh = csrAccessLabelZh(field.type, field.reserved);
+    const accessLabelZh = csrAccessLabel(field.type, field.reserved, "zh");
+    const accessLabel = locale === "zh" ? accessLabelZh : csrAccessLabel(field.type, field.reserved, locale);
     const upperType = field.type.toUpperCase();
     const readOnly =
       Boolean(field.reserved) ||
@@ -240,9 +339,17 @@ export function extractCsrFields(
       binValue,
       matchedEnum,
       accessKind,
+      accessLabel,
       accessLabelZh,
       readOnly,
     });
+
+    const fieldLongName =
+      locale === "en" ? field.long_name : (field.long_name_zh || field.long_name);
+    const fieldDescRaw =
+      locale === "en"
+        ? (matchedEnum?.description ?? field.description)
+        : (matchedEnum?.description ?? field.description);
 
     for (let idx = 0; idx < slices.length; idx++) {
       const s = slices[idx];
@@ -264,9 +371,9 @@ export function extractCsrFields(
         bits: sliceBits,
         kind: accessKind,
         description: [
-          field.long_name,
-          accessLabelZh,
-          matchedEnum?.description ?? field.description,
+          locale === "zh" ? field.long_name : fieldLongName,
+          accessLabel,
+          summarizeAdocTooltip(fieldDescRaw),
         ]
           .filter(Boolean)
           .join(" — "),
@@ -346,7 +453,9 @@ export function generateCsrSnippets(
   value: bigint,
   xlen: ToolsXlen,
   baseValue = 0n,
+  locale: UiLocale = "zh",
 ): CsrCodeSnippets {
+  const m = getMessages(locale).codecs.csr;
   const width = resolveCsrWidth(csr, xlen);
   const mask = widthMask(width);
   const val = value & mask;
@@ -360,7 +469,7 @@ export function generateCsrSnippets(
     `#define CSR_${prefix} ${csr.address_hex}`,
   ];
 
-  const extracted = detail ? extractCsrFields(val, xlen, detail, csr) : null;
+  const extracted = detail ? extractCsrFields(val, xlen, detail, csr, locale) : null;
   if (extracted) {
     for (const ef of extracted.fields) {
       if (ef.field.reserved) continue;
@@ -384,41 +493,41 @@ export function generateCsrSnippets(
   const asmLines: string[] = [];
   if (csr.kind === "debug_dm") {
     asmLines.push(
-      `# Debug Module 寄存器 ${csr.name} (DMI 地址 ${csr.address_hex})`,
-      `# 需通过 JTAG/DMI 访问（不可直接使用 csrr/csrw 指令）`,
-      `# 目标值: ${formatHexBigInt(val, width, { pad: true })}`,
+      m.dmComment1(csr.name, csr.address_hex),
+      m.dmComment2,
+      m.dmComment3(formatHexBigInt(val, width, { pad: true })),
     );
   } else {
     const setBits = val & ~base;
     const clearBits = base & ~val;
     asmLines.push(
-      `# 读取当前 ${csr.name} (${csr.address_hex})`,
+      m.asmReadCurrent(csr.name, csr.address_hex),
       `csrr  t0, ${csr.name}`,
       ``,
-      `# 直接写入目标值 ${formatHexBigInt(val, width)}`,
+      m.asmWriteDirect(formatHexBigInt(val, width)),
       `li    t1, ${formatHexBigInt(val, width)}`,
       `csrw  ${csr.name}, t1`,
     );
 
     if (setBits !== 0n || clearBits !== 0n) {
-      asmLines.push(``, `# 按位增量修改（相对于 ${formatHexBigInt(base, width)}）`);
+      asmLines.push(``, m.asmIncremental(formatHexBigInt(base, width)));
       if (setBits !== 0n) {
         if (setBits < 32n) {
-          asmLines.push(`csrrsi x0, ${csr.name}, ${setBits.toString(10)}   # 置位 ${formatHexBigInt(setBits, width)}`);
+          asmLines.push(`csrrsi x0, ${csr.name}, ${setBits.toString(10)}   ${m.asmSetBitsImm(formatHexBigInt(setBits, width))}`);
         } else {
           asmLines.push(
             `li    t1, ${formatHexBigInt(setBits, width)}`,
-            `csrrs x0, ${csr.name}, t1        # 置位指定位域`,
+            `csrrs x0, ${csr.name}, t1        ${m.asmSetBitsMask}`,
           );
         }
       }
       if (clearBits !== 0n) {
         if (clearBits < 32n) {
-          asmLines.push(`csrrci x0, ${csr.name}, ${clearBits.toString(10)}   # 清零 ${formatHexBigInt(clearBits, width)}`);
+          asmLines.push(`csrrci x0, ${csr.name}, ${clearBits.toString(10)}   ${m.asmClearBitsImm(formatHexBigInt(clearBits, width))}`);
         } else {
           asmLines.push(
             `li    t1, ${formatHexBigInt(clearBits, width)}`,
-            `csrrc x0, ${csr.name}, t1        # 清零指定位域`,
+            `csrrc x0, ${csr.name}, t1        ${m.asmClearBitsMask}`,
           );
         }
       }
@@ -482,6 +591,7 @@ export interface DecodedTrapCause {
   cause?: ToolsTrapCause;
   titleZh: string;
   titleEn: string;
+  category: string;
   categoryZh: string;
   isCustom: boolean;
   isReserved: boolean;
@@ -496,7 +606,10 @@ export function decodeTrapCause(
   rawValue: bigint,
   xlen: ToolsXlen,
   causes: ToolsTrapCause[] = [],
+  locale: UiLocale = "zh",
 ): DecodedTrapCause {
+  const m = getMessages(locale).codecs.csr;
+  const zhM = getMessages("zh").codecs.csr;
   const value = rawValue & widthMask(xlen);
   const topBitPos = BigInt(xlen - 1);
   const interrupt = ((value >> topBitPos) & 1n) === 1n;
@@ -519,24 +632,26 @@ export function decodeTrapCause(
     titleZh = match.label_zh;
     titleEn = match.label_en;
   } else if (interrupt) {
+    const codeStr = code.toString(10);
     if (code >= 16n) {
       isCustom = true;
-      titleZh = `平台 / 自定义中断 #${code.toString(10)}`;
-      titleEn = `Platform / Custom interrupt #${code.toString(10)}`;
+      titleZh = zhM.trapCustomInterrupt(codeStr);
+      titleEn = getMessages("en").codecs.csr.trapCustomInterrupt(codeStr);
     } else {
       isReserved = true;
-      titleZh = `标准保留中断码 #${code.toString(10)}`;
-      titleEn = `Reserved standard interrupt #${code.toString(10)}`;
+      titleZh = zhM.trapReservedInterrupt(codeStr);
+      titleEn = getMessages("en").codecs.csr.trapReservedInterrupt(codeStr);
     }
   } else {
+    const codeStr = code.toString(10);
     if ((code >= 24n && code <= 31n) || (code >= 48n && code <= 63n)) {
       isCustom = true;
-      titleZh = `自定义异常 #${code.toString(10)}`;
-      titleEn = `Designated for custom use #${code.toString(10)}`;
+      titleZh = zhM.trapCustomException(codeStr);
+      titleEn = getMessages("en").codecs.csr.trapCustomException(codeStr);
     } else {
       isReserved = true;
-      titleZh = `保留异常码 #${code.toString(10)}`;
-      titleEn = `Reserved exception code #${code.toString(10)}`;
+      titleZh = zhM.trapReservedException(codeStr);
+      titleEn = getMessages("en").codecs.csr.trapReservedException(codeStr);
     }
   }
 
@@ -546,10 +661,10 @@ export function decodeTrapCause(
       msb: xlen - 1,
       lsb: xlen - 1,
       label: "Interrupt",
-      sublabel: interrupt ? "1 (中断)" : "0 (异常)",
+      sublabel: interrupt ? m.trapIntSublabel : m.trapExcSublabel,
       bits: interrupt ? "1" : "0",
       kind: interrupt ? "imm" : "rd",
-      description: `最高位 bit[${xlen - 1}]：1 表示异步中断，0 表示同步异常`,
+      description: m.trapIntDesc(xlen - 1),
     },
     {
       id: "trap-code",
@@ -558,7 +673,7 @@ export function decodeTrapCause(
       label: "Exception Code",
       sublabel: `${code.toString(10)} (${codeHex})`,
       kind: "csr",
-      description: `${titleZh} / ${titleEn}`,
+      description: locale === "en" ? titleEn : `${titleZh} / ${titleEn}`,
     },
   ];
 
@@ -572,7 +687,8 @@ export function decodeTrapCause(
     cause: match,
     titleZh,
     titleEn,
-    categoryZh: interrupt ? "异步中断 (Interrupt)" : "同步异常 (Exception)",
+    category: interrupt ? m.trapCatInterrupt : m.trapCatException,
+    categoryZh: interrupt ? zhM.trapCatInterrupt : zhM.trapCatException,
     isCustom,
     isReserved,
     segments,

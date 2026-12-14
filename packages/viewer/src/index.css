@@ -1038,27 +1038,27 @@ html[data-font-size="lg"] {
 }
 
 /* Localise admonition labels in Chinese text */
-[lang="zh-CN"] .admonitionblock td.icon .title {
+.doc-prose[lang="zh-CN"] .admonitionblock td.icon .title {
   font-size: 0;
   letter-spacing: 0;
 }
-[lang="zh-CN"] .admonitionblock td.icon .title::after {
+.doc-prose[lang="zh-CN"] .admonitionblock td.icon .title::after {
   font-size: 0.75rem;
   letter-spacing: 0.08em;
 }
-[lang="zh-CN"] .admonitionblock.note td.icon .title::after {
+.doc-prose[lang="zh-CN"] .admonitionblock.note td.icon .title::after {
   content: "注";
 }
-[lang="zh-CN"] .admonitionblock.tip td.icon .title::after {
+.doc-prose[lang="zh-CN"] .admonitionblock.tip td.icon .title::after {
   content: "提示";
 }
-[lang="zh-CN"] .admonitionblock.warning td.icon .title::after {
+.doc-prose[lang="zh-CN"] .admonitionblock.warning td.icon .title::after {
   content: "警告";
 }
-[lang="zh-CN"] .admonitionblock.caution td.icon .title::after {
+.doc-prose[lang="zh-CN"] .admonitionblock.caution td.icon .title::after {
   content: "注意";
 }
-[lang="zh-CN"] .admonitionblock.important td.icon .title::after {
+.doc-prose[lang="zh-CN"] .admonitionblock.important td.icon .title::after {
   content: "重要";
 }
 
@@ -1141,12 +1141,12 @@ html[data-font-size="lg"] {
   padding-left: 1.4em;
 }
 /* Syntax highlighting (Shiki dual-theme CSS variables) */
-.doc-prose pre code span[style*="--shiki-"] {
+:is(.doc-prose pre code, .shiki-code) span[style*="--shiki-"] {
   color: var(--shiki-light, inherit);
   font-style: var(--shiki-light-font-style, inherit);
   font-weight: var(--shiki-light-font-weight, inherit);
 }
-.dark .doc-prose pre code span[style*="--shiki-"] {
+.dark :is(.doc-prose pre code, .shiki-code) span[style*="--shiki-"] {
   color: var(--shiki-dark, inherit);
   font-style: var(--shiki-dark-font-style, inherit);
   font-weight: var(--shiki-dark-font-weight, inherit);

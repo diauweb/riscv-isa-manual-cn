@@ -23,6 +23,7 @@ import {
   filterNormativeRules,
   filterParams,
   formatHexBigInt,
+  formatRequirementExpr,
   generateCsrSnippets,
   parseBitLocation,
   parseHexBigInt,
@@ -1006,6 +1007,17 @@ describe("isaParser: -march parsing, dependency evaluation, and Profile comparis
     expect(
       evaluateRequirementExpr({ kind: "not", item: { kind: "ext", name: "M" } }, ctx).satisfied,
     ).toBe(false);
+
+    const idlReq = {
+      kind: "idl" as const,
+      expr: "MXLEN == 64",
+      reason: "RV64 only",
+      reason_zh: "仅支持 RV64",
+    };
+    expect(formatRequirementExpr(idlReq, "zh")).toBe("仅支持 RV64");
+    expect(formatRequirementExpr(idlReq, "en")).toBe("RV64 only");
+    expect(evaluateRequirementExpr(idlReq, ctx, "zh").notes).toEqual(["仅支持 RV64"]);
+    expect(evaluateRequirementExpr(idlReq, ctx, "en").notes).toEqual(["RV64 only"]);
   });
 
   test("compares parsed ISA against Profiles and builds diff-only Profile matrix", () => {
@@ -1076,7 +1088,9 @@ describe("normativeExport: filtering, Markdown checklist, and RFC-4180 CSV", () 
     {
       name: "CACHE_BLOCK_SIZE",
       long_name: "Cache Block Size",
+      long_name_zh: "缓存块大小",
       description: "Power-of-two | cache block size in bytes",
+      description_zh: "2 的幂 | 缓存块字节大小",
       exts: ["Zicbom"],
       schema_type: "integer",
       schema_summary: "integer (enum: 64, 128, ...)",
@@ -1095,6 +1109,7 @@ describe("normativeExport: filtering, Markdown checklist, and RFC-4180 CSV", () 
     expect(filterParams(PARAMS, { ext: "zicbom" })).toHaveLength(1);
     expect(filterParams(PARAMS, { ext: "rv32i" })).toHaveLength(0);
     expect(filterParams(PARAMS, { query: "cache block" })).toHaveLength(1);
+    expect(filterParams(PARAMS, { query: "缓存块" })).toHaveLength(1);
   });
 
   test("serializes Markdown checklist and table cleanly", () => {
@@ -1104,9 +1119,12 @@ describe("normativeExport: filtering, Markdown checklist, and RFC-4180 CSV", () 
     expect(md).toContain("[已审校]");
     expect(md).toContain("[机翻]");
 
-    const pmd = exportParamsMarkdown(PARAMS);
-    expect(pmd).toContain("`CACHE_BLOCK_SIZE`");
-    expect(pmd).toContain("\\|"); // pipe escaped inside markdown table
+    const pmdZh = exportParamsMarkdown(PARAMS);
+    expect(pmdZh).toContain("`CACHE_BLOCK_SIZE`");
+    expect(pmdZh).toContain("2 的幂 \\| 缓存块字节大小");
+
+    const pmdEn = exportParamsMarkdown(PARAMS, { lang: "en" });
+    expect(pmdEn).toContain("Power-of-two \\| cache block size in bytes");
   });
 
   test("serializes RFC-4180 CSV with proper quote doubling, newline quoting, and CRLF", () => {

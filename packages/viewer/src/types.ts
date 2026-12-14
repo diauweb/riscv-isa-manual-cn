@@ -51,8 +51,9 @@ import type {
   UnitRevisionEntry,
   UnitUpstreamRef,
   VolumeId,
+  VolumeMeta,
 } from "@riscv-cn/schema";
-export { blockEntryUnitId, normalizeBlockEntry } from "@riscv-cn/schema";
+export { blockEntryUnitId, normalizeBlockEntry, VOLUME_META } from "@riscv-cn/schema";
 
 export type {
   AnchorIndex,
@@ -107,6 +108,7 @@ export type {
   UnitRevisionEntry,
   UnitUpstreamRef,
   VolumeId,
+  VolumeMeta,
 };
 
 export type SiteChapter = SiteChapterEntry;

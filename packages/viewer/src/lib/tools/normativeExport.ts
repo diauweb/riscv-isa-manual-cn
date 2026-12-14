@@ -1,10 +1,13 @@
-import type {
-  ToolsNormativeRule,
-  ToolsNormativeScope,
-  ToolsParam,
-  TranslationStatus,
-  VolumeId,
-} from "@riscv-cn/schema";
+import {
+  VOLUME_META,
+  type ToolsNormativeRule,
+  type ToolsNormativeScope,
+  type ToolsParam,
+  type TranslationStatus,
+  type VolumeId,
+} from "../../types";
+import { getMessages, type UiLocale } from "../i18n";
+import type { ReadingLang } from "../settings";
 
 // ============================================================================
 // Filtering Helpers
@@ -91,7 +94,15 @@ export function filterParams(params: ToolsParam[], filter: ParamFilter): ToolsPa
       return false;
     }
     if (q) {
-      const hay = [p.name, p.long_name, p.description, p.schema_summary, ...p.exts]
+      const hay = [
+        p.name,
+        p.long_name,
+        p.long_name_zh ?? "",
+        p.description,
+        p.description_zh ?? "",
+        p.schema_summary,
+        ...p.exts,
+      ]
         .join("\n")
         .toLowerCase();
       if (!hay.includes(q)) return false;
@@ -103,19 +114,6 @@ export function filterParams(params: ToolsParam[], filter: ParamFilter): ToolsPa
 // ============================================================================
 // Markdown Checklist Serialization
 // ============================================================================
-
-const STATUS_LABEL_ZH: Record<TranslationStatus, string> = {
-  approved: "已审校",
-  machine: "机翻",
-  untranslated: "未译",
-};
-
-const VOLUME_LABEL_ZH: Record<VolumeId, string> = {
-  unpriv: "非特权架构卷",
-  priv: "特权架构卷",
-  profiles: "Profiles 规范",
-  debug: "调试规范",
-};
 
 function sanitizeSingleLine(text: string): string {
   return text.replace(/\r?\n+/g, " ").replace(/\s+/g, " ").trim();
@@ -129,6 +127,7 @@ export interface ExportNormativeMarkdownOptions {
   title?: string;
   checkedIds?: ReadonlySet<string>;
   includeEnglish?: boolean;
+  locale?: UiLocale;
 }
 
 /**
@@ -138,25 +137,33 @@ export function exportNormativeMarkdown(
   rules: ToolsNormativeRule[],
   options: ExportNormativeMarkdownOptions = {},
 ): string {
-  const title = options.title ?? "RISC-V 规范性条款核查表";
+  const locale = options.locale ?? "zh";
+  const t = getMessages(locale);
+  const title = options.title ?? t.codecs.exportMd.normativeTitle;
   const includeEnglish = options.includeEnglish ?? true;
   const checkedCount = options.checkedIds
     ? rules.filter((r) => options.checkedIds!.has(r.id)).length
-    : 0;
+    : undefined;
 
   const lines: string[] = [
     `# ${title}`,
     ``,
-    `> 共 ${rules.length} 条规范性条款` +
-      (options.checkedIds ? `（已勾选 ${checkedCount}/${rules.length}）` : ""),
+    t.codecs.exportMd.normativeCountLine(rules.length, checkedCount),
     ``,
   ];
 
   for (const rule of rules) {
     const checked = options.checkedIds?.has(rule.id) ? "x" : " ";
-    const statusLabel = STATUS_LABEL_ZH[rule.status];
-    const volLabel = VOLUME_LABEL_ZH[rule.volume_id] ?? rule.volume_id;
-    const chapterLabel = rule.chapter_title_zh || rule.chapter_title_en || rule.chapter_id;
+    const statusLabel = t.common.statusShort[rule.status];
+    const volMeta = VOLUME_META[rule.volume_id];
+    const volLabel =
+      locale === "en"
+        ? (volMeta?.title_en ?? rule.volume_id)
+        : (volMeta?.title_zh ?? rule.volume_id);
+    const chapterLabel =
+      locale === "en"
+        ? (rule.chapter_title_en || rule.chapter_title_zh || rule.chapter_id)
+        : (rule.chapter_title_zh || rule.chapter_title_en || rule.chapter_id);
     const zh = sanitizeSingleLine(rule.zh_text);
     const en = sanitizeSingleLine(rule.en_text);
 
@@ -164,10 +171,10 @@ export function exportNormativeMarkdown(
       `- [${checked}] **\`${rule.id}\`** · ${volLabel} / ${chapterLabel} · [${statusLabel}]`,
     );
     if (zh) {
-      lines.push(`  - 中文：${zh}`);
+      lines.push(`  - ${t.codecs.exportMd.zhLinePrefix}${zh}`);
     }
     if (includeEnglish && en) {
-      lines.push(`  - English: ${en}`);
+      lines.push(`  - ${t.codecs.exportMd.enLinePrefix}${en}`);
     }
   }
 
@@ -176,23 +183,30 @@ export function exportNormativeMarkdown(
 
 export function exportParamsMarkdown(
   params: ToolsParam[],
-  options: { title?: string } = {},
+  options: { title?: string; lang?: ReadingLang; locale?: UiLocale } = {},
 ): string {
-  const title = options.title ?? "RISC-V 实现参数 (Implementation Parameters) 核查表";
+  const locale = options.locale ?? "zh";
+  const t = getMessages(locale);
+  const title = options.title ?? t.codecs.exportMd.paramsTitle;
+  const lang = options.lang ?? "zh";
   const lines: string[] = [
     `# ${title}`,
     ``,
-    `> 共 ${params.length} 项实现参数`,
+    t.codecs.exportMd.paramsCountLine(params.length),
     ``,
-    `| 参数名 | 所属扩展 | 类型与约束 | 说明 |`,
+    t.codecs.exportMd.paramsTableHeader,
     `| --- | --- | --- | --- |`,
   ];
 
   for (const p of params) {
     const exts = p.exts.length > 0 ? p.exts.join(", ") : "-";
     const schema = p.schema_summary || p.schema_type;
+    const desc =
+      lang === "en"
+        ? p.description || p.long_name || p.description_zh || p.long_name_zh || ""
+        : p.description_zh || p.long_name_zh || p.description || p.long_name;
     lines.push(
-      `| \`${escapeMdTableCell(p.name)}\` | ${escapeMdTableCell(exts)} | ${escapeMdTableCell(schema)} | ${escapeMdTableCell(p.description || p.long_name)} |`,
+      `| \`${escapeMdTableCell(p.name)}\` | ${escapeMdTableCell(exts)} | ${escapeMdTableCell(schema)} | ${escapeMdTableCell(desc)} |`,
     );
   }
 

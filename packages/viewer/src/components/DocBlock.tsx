@@ -2,7 +2,8 @@ import React, { memo, useEffect, useState } from "react";
 import { Info, Languages, Link2 } from "lucide-react";
 import type { RenderedUnit } from "../types";
 import type { ReadingLang } from "../lib/settings";
-import { STATUS_LABEL } from "../lib/snapshots";
+import { useI18n } from "../lib/i18n";
+import { statusLabel } from "../lib/snapshots";
 import { DATA_BASE_URL } from "../utils/dataClient";
 import { cx } from "./ui";
 
@@ -102,6 +103,7 @@ const DocBlockImpl: React.FC<DocBlockProps> = ({
   domId,
   fallbackHeadingTitle,
 }) => {
+  const { locale, t } = useI18n();
   const [revealed, setRevealed] = useState(false);
   useEffect(() => setRevealed(false), [lang]);
 
@@ -111,7 +113,7 @@ const DocBlockImpl: React.FC<DocBlockProps> = ({
   const effectiveStatus = isUntranslated
     ? "untranslated"
     : (block.status ?? (block.translatable ? "machine" : "approved"));
-  const statusText = isUntranslated ? "未翻译" : STATUS_LABEL[effectiveStatus];
+  const statusText = statusLabel(effectiveStatus, locale);
   const single = lang === "zh" || lang === "en";
   const canReveal = block.translatable && single && block.kind !== "heading" && !isUntranslated;
 
@@ -133,7 +135,7 @@ const DocBlockImpl: React.FC<DocBlockProps> = ({
           onInspect(unitId);
         }}
       >
-        详情与改进
+        {t.docBlock.inspectAndImprove}
       </button>
       <button
         type="button"
@@ -142,18 +144,18 @@ const DocBlockImpl: React.FC<DocBlockProps> = ({
           onCopyLink(permalink);
         }}
       >
-        复制链接
+        {t.docBlock.copyLink}
       </button>
     </div>
   );
 
   const actions = (
-    <div className="doc-actions" aria-label="段落操作">
+    <div className="doc-actions" aria-label={t.docBlock.blockActionsAria}>
       <div className="doc-actions-list">
         <button
           type="button"
           className="doc-action"
-          title="复制本段链接"
+          title={t.docBlock.copyBlockLinkTitle}
           onClick={() => onCopyLink(permalink)}
         >
           <Link2 className="h-3.5 w-3.5" />
@@ -163,7 +165,7 @@ const DocBlockImpl: React.FC<DocBlockProps> = ({
             type="button"
             className="doc-action"
             data-active={revealed ? "true" : undefined}
-            title={lang === "zh" ? "显示英文原文" : "显示中文译文"}
+            title={lang === "zh" ? t.docBlock.revealEnTitle : t.docBlock.revealZhTitle}
             onClick={() => setRevealed((v) => !v)}
           >
             <Languages className="h-3.5 w-3.5" />
@@ -172,7 +174,7 @@ const DocBlockImpl: React.FC<DocBlockProps> = ({
         <button
           type="button"
           className="doc-action"
-          title="段落详情 · 历史 · 参与改进"
+          title={t.docBlock.inspectTitle}
           onClick={() => onInspect(unitId)}
         >
           <Info className="h-3.5 w-3.5" />
@@ -183,7 +185,7 @@ const DocBlockImpl: React.FC<DocBlockProps> = ({
 
   const anchorChip =
     showAnchors && anchorId ? (
-      <a className="doc-anchor-chip" href={permalink} title="规范锚点">
+      <a className="doc-anchor-chip" href={permalink} title={t.docBlock.anchorChipTitle}>
         #{anchorId}
       </a>
     ) : null;
@@ -249,13 +251,13 @@ const DocBlockImpl: React.FC<DocBlockProps> = ({
           ) : (
             <span lang={primaryLang}>{fallbackHeadingTitle ?? ""}</span>
           )}
-          <a className="doc-permalink" href={permalink} aria-label="本节链接">
+          <a className="doc-permalink" href={permalink} aria-label={t.docBlock.sectionLinkAria}>
             #
           </a>
           <button
             type="button"
             className="doc-touch-inspect"
-            aria-label="标题详情"
+            aria-label={t.docBlock.headingDetailsAria}
             onClick={() => onInspect(unitId)}
           >
             <Info className="h-3.5 w-3.5" />
@@ -283,7 +285,7 @@ const DocBlockImpl: React.FC<DocBlockProps> = ({
     (hasEn ? (
       <Html html={block.en_html} lang="en" scopeKey={`${scopeBase}-en`} scrollX={scrollX} />
     ) : (
-      <div className="doc-prose doc-untranslated-empty">此段落尚未同步原文与译文</div>
+      <div className="doc-prose doc-untranslated-empty">{t.docBlock.emptyUntranslated}</div>
     ));
 
   // --------------------------------------------- language-neutral (code, diagram…)

@@ -1,4 +1,5 @@
 import {
+  VOLUME_META,
   blockEntryUnitId,
   type ResolvedChapter,
   type SiteChapter,
@@ -8,6 +9,7 @@ import {
   type TranslationStatus,
   type VolumeId,
 } from "../types";
+import { getMessages, type UiLocale } from "./i18n";
 import type { ReadingLang } from "./settings";
 
 /** Stable, human-friendly ref for URLs: the ratified tag, else a SHA prefix. */
@@ -145,61 +147,47 @@ export const STATUS_LABEL: Record<TranslationStatus, string> = {
   approved: "已审校",
 };
 
+export function statusLabel(
+  status: TranslationStatus,
+  locale: UiLocale = "zh",
+): string {
+  return getMessages(locale).common.status[status];
+}
+
 export const VOLUME_NUMERAL: Record<VolumeId, string> = {
-  unpriv: "I",
-  priv: "II",
-  profiles: "III",
-  debug: "IV",
+  unpriv: VOLUME_META.unpriv.numeral,
+  priv: VOLUME_META.priv.numeral,
+  profiles: VOLUME_META.profiles.numeral,
+  debug: VOLUME_META.debug.numeral,
 };
 
 /**
- * Strip redundant manual/book prefixes (e.g. "RISC-V 指令集手册 第一卷：非特权级架构" -> "非特权级架构")
- * so volume headings don't repeat the site title or volume numeral.
+ * Return the canonical display title for a volume (without manual prefix or numeral),
+ * backed by `VOLUME_META` so UI headings are immune to inconsistent translations.
  */
 export function cleanVolumeTitle(
   vol: Pick<SiteVolume, "id" | "title_en" | "title_zh">,
   lang: ReadingLang,
 ): string {
-  const raw = (lang === "en" ? vol.title_en : vol.title_zh || vol.title_en).trim();
-  const stripped = raw
-    .replace(
-      /^(?:The\s+)?RISC-V\s+Instruction\s+Set\s+Manual[,:\s—-]*(?:Volume\s+[IVX\d]+[,:\s—-]*)?/i,
-      "",
-    )
-    .replace(
-      /^RISC-V\s*指令集手册[\s，,：:—-]*(?:第[一二三四五六七八九十百\d]+卷|卷\s*[IVX\d]+)?[\s，,：:—-]*/i,
-      "",
-    )
-    .replace(
-      /^(?:Volume\s+[IVX\d]+|第[一二三四五六七八九十百\d]+卷|卷\s*[IVX\d]+)[\s，,：:—-]+/i,
-      "",
-    )
-    .trim();
-  return stripped || raw;
+  const meta = VOLUME_META[vol.id];
+  if (meta) {
+    return lang === "en" ? meta.title_en : meta.title_zh;
+  }
+  return (lang === "en" ? vol.title_en : vol.title_zh || vol.title_en).trim();
 }
 
 /**
- * Derive a compact navigation tab label from the volume's own title + Roman numeral
- * without hardcoding volume names in UI code.
+ * Return a compact navigation tab label (`<Roman> · <short title>`) from `VOLUME_META`.
  */
 export function shortVolumeLabel(
   vol: Pick<SiteVolume, "id" | "title_en" | "title_zh">,
   lang: ReadingLang = "zh",
 ): string {
-  const base = cleanVolumeTitle(vol, lang);
-  let compact =
-    lang === "en"
-      ? base
-          .replace(/^RISC-V\s+/i, "")
-          .replace(/\s+(?:Instruction\s+Set\s+)?(?:Architecture|Specification)$/i, "")
-          .trim()
-      : base
-          .replace(/^RISC-V\s*/i, "")
-          .replace(/(?:指令集)?(?:架构|规范)$/, "")
-          .trim();
-  if (!compact) compact = base;
-  const numeral = VOLUME_NUMERAL[vol.id];
-  return numeral ? `${numeral} · ${compact}` : compact;
+  const meta = VOLUME_META[vol.id];
+  if (meta) {
+    return `${meta.numeral} · ${lang === "en" ? meta.short_en : meta.short_zh}`;
+  }
+  return cleanVolumeTitle(vol, lang);
 }
 
 const CJK_RE = /[\u4e00-\u9fff]/;

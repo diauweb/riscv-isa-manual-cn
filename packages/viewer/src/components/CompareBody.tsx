@@ -2,6 +2,7 @@ import React, { useMemo, useState } from "react";
 import { ArrowRightLeft, Minus, PenLine, Plus } from "lucide-react";
 import type { CompareRow, RenderedUnit } from "../types";
 import type { ReaderSettings } from "../lib/settings";
+import { useI18n } from "../lib/i18n";
 import { stripHtmlToText } from "../utils/diff";
 import { DocBlock, prepareBlockHtml } from "./DocBlock";
 import { WordDiff } from "./WordDiff";
@@ -57,33 +58,37 @@ const VISUAL_KINDS = new Set(["diagram", "math"]);
 const RenderedPair: React.FC<{ base: RenderedUnit; target: RenderedUnit }> = ({
   base,
   target,
-}) => (
-  <div className="grid gap-3 sm:grid-cols-2">
-    {(
-      [
-        ["旧版", base, "cmp-base"],
-        ["新版", target, "cmp-target"],
-      ] as const
-    ).map(([label, b, scope]) => (
-      <div key={label} className="min-w-0">
-        <div className="mb-1 text-[11px] font-medium text-[var(--fg-faint)]">
-          {label}
+}) => {
+  const { t } = useI18n();
+  return (
+    <div className="grid gap-3 sm:grid-cols-2">
+      {(
+        [
+          [t.compare.oldVersion, base, "cmp-base"],
+          [t.compare.newVersion, target, "cmp-target"],
+        ] as const
+      ).map(([label, b, scope]) => (
+        <div key={scope} className="min-w-0">
+          <div className="mb-1 text-[11px] font-medium text-[var(--fg-faint)]">
+            {label}
+          </div>
+          <div
+            className="doc-prose doc-scroll-x"
+            dangerouslySetInnerHTML={{
+              __html: prepareBlockHtml(b.en_html || (b.zh_html ?? ""), `${b.unit_id.slice(0, 8)}-${scope}`),
+            }}
+          />
         </div>
-        <div
-          className="doc-prose doc-scroll-x"
-          dangerouslySetInnerHTML={{
-            __html: prepareBlockHtml(b.en_html || (b.zh_html ?? ""), `${b.unit_id.slice(0, 8)}-${scope}`),
-          }}
-        />
-      </div>
-    ))}
-  </div>
-);
+      ))}
+    </div>
+  );
+};
 
 const CompareRowView: React.FC<{
   row: CompareRow;
   props: CompareBodyProps;
 }> = ({ row, props }) => {
+  const { t } = useI18n();
   const [showRendered, setShowRendered] = useState(false);
   const { settings } = props;
   const block = row.targetBlock ?? row.baseBlock;
@@ -127,24 +132,24 @@ const CompareRowView: React.FC<{
     case "added":
       label = (
         <div className="chg-label">
-          <Plus className="h-3 w-3" /> 新增
+          <Plus className="h-3 w-3" /> {t.compare.added}
         </div>
       );
       break;
     case "deleted":
       label = (
         <div className="chg-label">
-          <Minus className="h-3 w-3" /> 已删除
+          <Minus className="h-3 w-3" /> {t.compare.deleted}
         </div>
       );
       break;
     case "moved":
       label = (
         <div className="chg-label">
-          <ArrowRightLeft className="h-3 w-3" /> 移动
+          <ArrowRightLeft className="h-3 w-3" /> {t.compare.moved}
           {row.movedFromSection && (
             <span className="font-normal text-[var(--fg-faint)]">
-              自「{row.movedFromSection}」
+              {t.compare.movedFrom(row.movedFromSection)}
             </span>
           )}
         </div>
@@ -155,14 +160,14 @@ const CompareRowView: React.FC<{
       const target = row.targetBlock;
       label = (
         <div className="chg-label">
-          <PenLine className="h-3 w-3" /> 修改
+          <PenLine className="h-3 w-3" /> {t.compare.modified}
           {base && target && !VISUAL_KINDS.has(block.kind) && (
             <button
               type="button"
               onClick={() => setShowRendered((v) => !v)}
               className="ml-1 cursor-pointer font-normal text-[var(--fg-faint)] underline-offset-2 hover:text-[var(--accent-fg)] hover:underline"
             >
-              {showRendered ? "显示差异" : "显示新版排版"}
+              {showRendered ? t.compare.showDiff : t.compare.showRendered}
             </button>
           )}
         </div>
@@ -210,6 +215,7 @@ const CompareRowView: React.FC<{
 };
 
 export const CompareBody: React.FC<CompareBodyProps> = (props) => {
+  const { t } = useI18n();
   const { rows, changesOnly, skipUnitId } = props;
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
   const items = useMemo(() => buildItems(rows, changesOnly), [rows, changesOnly]);
@@ -217,7 +223,7 @@ export const CompareBody: React.FC<CompareBodyProps> = (props) => {
   if (rows.length === 0) {
     return (
       <p className="py-16 text-center text-sm text-[var(--fg-faint)]">
-        两个版本中都没有本章内容。
+        {t.compare.emptyBoth}
       </p>
     );
   }
@@ -228,7 +234,7 @@ export const CompareBody: React.FC<CompareBodyProps> = (props) => {
     <div className="doc-body">
       {!hasChanges && (
         <div className="mb-8 rounded-lg bg-[var(--bg-subtle)] px-4 py-3 text-sm text-[var(--fg-muted)]">
-          两个版本之间，本章内容没有变化。
+          {t.compare.noChanges}
         </div>
       )}
       {items.map((item) => {
@@ -253,7 +259,7 @@ export const CompareBody: React.FC<CompareBodyProps> = (props) => {
                 setExpanded((s) => new Set(s).add(item.key))
               }
             >
-              展开 {item.rows.length} 段未变更内容
+              {t.compare.expandUnchanged(item.rows.length)}
             </button>
           </div>
         );
