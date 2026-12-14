@@ -19,9 +19,11 @@ import {
   resolvedChapterQueryOptions,
   siteDataVersion,
   siteTreeQueryOptions,
+  toolsCatalogQueryOptions,
 } from "./utils/dataClient";
 import { buildCompareRows } from "./utils/diff";
-import { absoluteUrl, formatHash, parseHash, useHashRoute, type Route } from "./lib/route";
+import { REFERENCE_SECTIONS, absoluteUrl, formatHash, parseHash, referenceRoute, resolveLegacyRoute, useHashRoute, type Route } from "./lib/route";
+import { getMessages, I18nProvider } from "./lib/i18n";
 import { seedOfflineIndex } from "./lib/pwa";
 import { useReaderSettings, type ReaderSettings } from "./lib/settings";
 import {
@@ -36,6 +38,7 @@ import {
   findAnchorElement,
   flashElement,
   lookupAnchor,
+  resolveAnchorNavigationVersion,
   scrollToElement,
 } from "./lib/anchors";
 import { searchEntryAt } from "./lib/search";
@@ -49,14 +52,11 @@ import { Inspector } from "./components/Inspector";
 import { SetupWelcome } from "./components/SetupWelcome";
 import { Kbd, Spinner, cx } from "./components/ui";
 
-const ToolsPage = React.lazy(() => import("./components/tools/ToolsPage"));
+import { ArchitecturePicker } from "./components/reference/ArchitecturePicker";
+import { resolveArchitecture } from "./lib/reference";
 
-const TOOL_TITLES: Record<string, string> = {
-  inst: "指令编解码器",
-  csr: "CSR & Debug 计算器",
-  isa: "-march & Profile 矩阵",
-  normative: "规范条款与参数核查",
-};
+const ReferencePage = React.lazy(() => import("./components/reference/ReferencePage"));
+const RuleIndex = React.lazy(() => import("./components/tools/NormativeTool"));
 
 // ---------------------------------------------------------------------------
 // Data hooks
@@ -261,8 +261,27 @@ export const App: React.FC = () => {
     return task;
   }, [demoMode]);
 
-  const { route, navKey, navigate } = useHashRoute();
-  const { settings, update } = useReaderSettings();
+  const { route: rawRoute, navKey, navigate } = useHashRoute();
+  const route = useMemo(() => resolveLegacyRoute(rawRoute), [rawRoute]);
+  const inReference = route.page === "reference";
+  const isRules = route.page === "rules";
+  const lastManual = useRef<Route | null>(null);
+  useEffect(() => {
+    if (rawRoute.page === "tools") navigate(route, { replace: true });
+    if (route.page === "chapter" || route.page === "home") lastManual.current = route;
+  }, [rawRoute, route, navigate]);
+  const catalog = useQuery({
+    ...toolsCatalogQueryOptions(demoMode, dataVersion),
+    enabled: inReference && !!index,
+  });
+  const { settings, update, locale } = useReaderSettings();
+  const t = getMessages(locale);
+  const architecture = useMemo(
+    () => inReference && catalog.data ? resolveArchitecture(catalog.data, {
+      march: route.march, xlen: route.xlen, target: route.target,
+    }, locale) : undefined,
+    [catalog.data, inReference, route.march, route.xlen, route.target, locale],
+  );
 
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
@@ -382,7 +401,9 @@ export const App: React.FC = () => {
     [rV],
   );
   const homeHref = formatHash({ page: "home", v: rV });
-  const toolsHref = formatHash({ page: "tools", tool: route.tool ?? "inst", v: rV });
+  const manualHref = (inReference || isRules) && lastManual.current?.v === rV && lastManual.current
+    ? formatHash(lastManual.current) : homeHref;
+  const referenceHref = formatHash(referenceRoute(route));
 
   // -------------------------------------------------------------- TOC/spy
   const sections = useMemo(() => tocSections(headBundle, settings.lang), [headBundle, settings.lang]);
@@ -401,11 +422,13 @@ export const App: React.FC = () => {
     if (!index || contentLoading) return;
     if (handledNav.current === navKey) return;
     handledNav.current = navKey;
-    const pageKey = `${route.page}/${route.volume}/${route.chapter}/${route.tool}/${route.v}/${route.cmp}`;
+    const pageKey = `${route.page}/${route.volume}/${route.chapter}/${route.section}/${route.entry}/${route.v}/${route.cmp}`;
     const samePage = pageKey === lastPageKey.current;
     lastPageKey.current = pageKey;
     lastProgrammaticScroll.current = Date.now();
 
+    // Reference documents handle their own anchors after lazy data and fields have loaded.
+    if (route.page === "reference" && route.at) return;
     requestAnimationFrame(() => {
       if (route.at) {
         const el = findAnchorElement(route.at);
@@ -475,7 +498,8 @@ export const App: React.FC = () => {
         try {
           const t = await lookupAnchor(id, demoMode);
           if (t) {
-            go({ page: "chapter", volume: t.volume, chapter: t.chapter, v: route.v, at: t.anchorId || id });
+            const nextV = resolveAnchorNavigationVersion(t, route.v, targetTree.volumes);
+            go({ page: "chapter", volume: t.volume, chapter: t.chapter, v: nextV, at: t.anchorId || id });
             return;
           }
         } catch {
@@ -497,7 +521,7 @@ export const App: React.FC = () => {
           }
         }
       }
-      showToast("未找到引用的位置");
+      showToast(t.app.anchorNotFound);
     };
 
     const onClick = async (e: MouseEvent) => {
@@ -534,11 +558,12 @@ export const App: React.FC = () => {
             (await lookupAnchor(id, demoMode).catch(() => null)) ??
             (await lookupAnchor(citeKey, demoMode).catch(() => null));
           if (cross) {
-            go({ page: "chapter", volume: cross.volume, chapter: cross.chapter, v: route.v, at: cross.anchorId || citeKey });
+            const nextV = resolveAnchorNavigationVersion(cross, route.v, targetTree.volumes);
+            go({ page: "chapter", volume: cross.volume, chapter: cross.chapter, v: nextV, at: cross.anchorId || citeKey });
             return;
           }
           const citeText = a.getAttribute("data-cite-text");
-          showToast(citeText ? `参考文献：${citeText}` : `参考文献：${citeKey}`);
+          showToast(t.app.referenceToast(citeText || citeKey));
           return;
         }
         await resolveAndNavigateAnchor(id);
@@ -566,7 +591,7 @@ export const App: React.FC = () => {
     };
     document.addEventListener("click", onClick);
     return () => document.removeEventListener("click", onClick);
-  }, [go, route, volumes, demoMode, showToast]);
+  }, [go, route, volumes, targetTree.volumes, demoMode, showToast, t]);
 
   const scrollToChange = useCallback(
     (idx: number) => {
@@ -620,15 +645,22 @@ export const App: React.FC = () => {
 
   // Document title
   useEffect(() => {
-    const base = "RISC-V 指令集手册";
-    if (route.page === "tools") {
-      const toolLabel = TOOL_TITLES[route.tool ?? "inst"] ?? "工具箱";
-      document.title = `${toolLabel} · 工具箱 · ${base}`;
+    const base = t.common.siteTitle;
+    if (route.page === "reference") {
+      document.title = [
+        route.entry,
+        route.section && (t.reference.sections[route.section] ?? REFERENCE_SECTIONS[route.section]),
+        t.app.referenceTitle,
+        base,
+      ]
+        .filter(Boolean).join(" · ");
+    } else if (route.page === "rules") {
+      document.title = `${t.app.rulesTitle} · ${base}`;
     } else if (route.page === "chapter" && chapterMeta) {
       const raw = settings.lang === "en" ? chapterMeta.title_en : chapterMeta.title_zh || chapterMeta.title_en;
       document.title = `${cleanChapterTitle(raw)} · ${base}`;
     } else document.title = base;
-  }, [route.page, route.tool, chapterMeta, settings.lang]);
+  }, [route.page, route.section, route.entry, chapterMeta, settings.lang, t]);
 
   const onInspect = useCallback((uid: string) => setInspectedUnitId(uid), []);
   const onCopyLink = useCallback(
@@ -636,13 +668,13 @@ export const App: React.FC = () => {
       const url = absoluteUrl(parseHash(href));
       try {
         await navigator.clipboard.writeText(url);
-        showToast("链接已复制");
+        showToast(t.app.linkCopied);
       } catch {
         window.history.replaceState(window.history.state, "", href);
-        showToast("已更新地址栏链接");
+        showToast(t.app.urlUpdated);
       }
     },
-    [showToast],
+    [showToast, t],
   );
 
   const inspectedBlock = inspectedUnitId
@@ -673,283 +705,318 @@ export const App: React.FC = () => {
     : null;
 
   // ------------------------------------------------------------- renders
+  let root: React.ReactNode;
   if (indexLoading) {
-    return <Spinner label="正在加载手册…" />;
-  }
-  if (!index || !snapshot) {
-    return (
+    root = <Spinner label={t.app.loadingManual} />;
+  } else if (!index || !snapshot) {
+    root = (
       <SetupWelcome
         errorMessage={indexError}
         onLoadDemo={() => setDemoMode(true)}
+        onToggleLocale={() => update("uiLang", locale === "zh" ? "en" : "zh")}
       />
-    );
-  }
-
-  const parent = parentSnapshot(index, snapshot);
-  const fallbackBase =
-    parent ?? index.snapshots[Math.max(0, index.snapshots.indexOf(snapshot) - 1)];
-  const canCompare = route.page === "chapter" && index.snapshots.length > 1;
-
-  const changedHere =
-    snapshot.parent_sha && !snapshot.is_baseline ? (chapterMeta?.changed_blocks ?? 0) : 0;
-
-  const refOf = (s: SiteSnapshot) => (s.sha === index.default_sha ? undefined : snapshotRef(s));
-
-  const compareBar: CompareBarModel | null =
-    comparing && baseSnapshot
-      ? {
-          base: baseSnapshot,
-          target: snapshot,
-          stats,
-          changesOnly,
-          onSelectBase: (s) => go({ ...route, cmp: snapshotRef(s), at: activeSectionId ?? undefined }),
-          onSelectTarget: (s) => go({ ...route, v: snapshotRef(s), at: activeSectionId ?? undefined }),
-          onToggleChangesOnly: setChangesOnly,
-          onExit: () => go({ ...route, cmp: undefined, at: activeSectionId ?? undefined }),
-        }
-      : null;
-
-  const compareState: CompareState | null =
-    comparing && baseSnapshot
-      ? {
-          base: baseSnapshot,
-          target: snapshot,
-          baseBundle: base.bundle,
-          rows,
-          changesOnly,
-          activeRowKey: activeChangeIdx >= 0 ? (changeRows[activeChangeIdx]?.rowKey ?? null) : null,
-        }
-      : null;
-
-  const chapters = activeVolumeChapters;
-  const chapterIdx = chapters.findIndex((c) => c.id === route.chapter);
-  const showRail = route.page === "chapter";
-
-  let page: React.ReactNode;
-  if (route.page === "tools") {
-    page = (
-      <Suspense fallback={<Spinner label="正在加载工具箱…" />}>
-        <ToolsPage
-          route={route}
-          demoMode={demoMode}
-          dataVersion={dataVersion}
-          onNavigate={navigate}
-          onNotify={showToast}
-        />
-      </Suspense>
-    );
-  } else if (route.page === "home") {
-    page = (
-      <HomePage
-        index={index}
-        snapshot={snapshot}
-        volumes={targetTree.volumes}
-        vParam={rV}
-        lang={settings.lang}
-      />
-    );
-  } else if (targetTree.loading && !activeVolume) {
-    page = <Spinner label="正在加载目录…" />;
-  } else if (!activeVolume || !chapterMeta) {
-    page = (
-      <div className="mx-auto max-w-md py-24 text-center">
-        <p className="text-lg font-medium">未找到章节</p>
-        <p className="mt-1.5 text-sm text-[var(--fg-muted)]">
-          {snapshotLabel(snapshot)} · {route.chapter ?? route.volume}
-        </p>
-        <div className="mt-6 flex justify-center gap-3 text-sm">
-          <a href={homeHref} className="rounded-lg border border-[var(--line)] px-3 py-1.5 hover:bg-[var(--bg-subtle)]">
-            返回首页
-          </a>
-          {route.v && (
-            <a
-              href={formatHash({ ...route, v: undefined, cmp: undefined })}
-              className="rounded-lg bg-[var(--accent)] px-3 py-1.5 text-white dark:text-[#141519]"
-            >
-              切换至默认版本
-            </a>
-          )}
-        </div>
-      </div>
     );
   } else {
-    page = (
-      <ChapterPage
-        snapshot={snapshot}
-        chapter={chapterMeta}
-        bundle={target.bundle}
-        loading={contentLoading}
-        error={target.error ?? base.error}
-        settings={settings}
-        compare={compareState}
-        changedHere={changedHere}
-        prevChapter={chapterIdx > 0 ? chapters[chapterIdx - 1] : undefined}
-        nextChapter={chapterIdx >= 0 ? chapters[chapterIdx + 1] : undefined}
-        makePermalink={makePermalink}
-        chapterHref={(id) => chapterHref(activeVolume.id, id)}
-        onShowChanges={
-          parent ? () => go({ ...route, cmp: snapshotRef(parent), at: undefined }) : undefined
-        }
-        onInspect={onInspect}
-        onCopyLink={onCopyLink}
-        demoMode={demoMode}
-        dataVersion={dataVersion}
-        vParam={rV}
-      />
+    const parent = parentSnapshot(index, snapshot);
+    const fallbackBase =
+      parent ?? index.snapshots[Math.max(0, index.snapshots.indexOf(snapshot) - 1)];
+    const canCompare = route.page === "chapter" && index.snapshots.length > 1;
+
+    const changedHere =
+      snapshot.parent_sha && !snapshot.is_baseline ? (chapterMeta?.changed_blocks ?? 0) : 0;
+
+    const refOf = (s: SiteSnapshot) => (s.sha === index.default_sha ? undefined : snapshotRef(s));
+
+    const compareBar: CompareBarModel | null =
+      comparing && baseSnapshot
+        ? {
+            base: baseSnapshot,
+            target: snapshot,
+            stats,
+            changesOnly,
+            onSelectBase: (s) => go({ ...route, cmp: snapshotRef(s), at: activeSectionId ?? undefined }),
+            onSelectTarget: (s) => go({ ...route, v: snapshotRef(s), at: activeSectionId ?? undefined }),
+            onToggleChangesOnly: setChangesOnly,
+            onExit: () => go({ ...route, cmp: undefined, at: activeSectionId ?? undefined }),
+          }
+        : null;
+
+    const compareState: CompareState | null =
+      comparing && baseSnapshot
+        ? {
+            base: baseSnapshot,
+            target: snapshot,
+            baseBundle: base.bundle,
+            rows,
+            changesOnly,
+            activeRowKey: activeChangeIdx >= 0 ? (changeRows[activeChangeIdx]?.rowKey ?? null) : null,
+          }
+        : null;
+
+    const chapters = activeVolumeChapters;
+    const chapterIdx = chapters.findIndex((c) => c.id === route.chapter);
+    const showRail = route.page === "chapter";
+
+    let page: React.ReactNode;
+    const defaultVersion = snapshotRef(resolveSnapshot(index, undefined)!);
+    const historical = snapshot.sha !== index.default_sha;
+    const updateRoute = (patch: Partial<Route>, replace = true) => navigate({ ...route, ...patch }, { replace });
+    const copyShareLink = () => void onCopyLink(formatHash(route));
+    if (inReference) {
+      page = (
+        <Suspense fallback={<Spinner label={t.app.loadingReference} />}>
+          {catalog.isPending ? <Spinner label={t.app.loadingCatalog} /> : catalog.error || !architecture ? (
+            <div className="mx-auto max-w-lg px-5 py-24 text-center">
+              <h1 className="text-xl font-semibold">{t.app.referenceLoadError}</h1>
+              <p className="my-4 text-sm text-[var(--fg-muted)]">{catalog.error?.message}</p>
+              <button className="cursor-pointer text-[var(--accent-fg)]" onClick={() => void catalog.refetch()}>{t.common.retry}</button>
+            </div>
+          ) : (
+            <ReferencePage
+              route={route} catalog={catalog.data} arch={architecture}
+              demoMode={demoMode} dataVersion={dataVersion} lang={settings.lang}
+              manualVersion={defaultVersion}
+              historicalVersion={historical ? snapshotLabel(snapshot) : undefined}
+              manualHref={manualHref} navKey={navKey}
+              mobileOpen={mobileNavOpen} onCloseMobile={() => setMobileNavOpen(false)}
+              onUpdateRoute={updateRoute} onNotify={showToast} onCopyShareLink={copyShareLink}
+              onOpenSearch={() => setSearchOpen(true)}
+            />
+          )}
+        </Suspense>
+      );
+    } else if (isRules) {
+      page = (
+        <div className="mx-auto max-w-[70rem] pb-24">
+          <h1 className="text-3xl font-bold tracking-tight">{t.app.rulesTitle}</h1>
+          <p className="mt-2 mb-7 text-sm text-[var(--fg-muted)]">
+            {t.app.rulesSubtitle(defaultVersion)}
+            {historical && <a href={manualHref} className="ml-1 text-[var(--accent-fg)]">{t.app.returnToManual(snapshotLabel(snapshot))}</a>}
+          </p>
+          <Suspense fallback={<Spinner label={t.app.loadingRules} />}>
+            <RuleIndex route={route} demoMode={demoMode} dataVersion={dataVersion} manualVersion={defaultVersion} vParam={defaultVersion} lang={settings.lang}
+              onUpdateRoute={updateRoute} onCopyShareLink={copyShareLink} onNotify={showToast} />
+          </Suspense>
+        </div>
+      );
+    } else if (route.page === "home") {
+      page = (
+        <HomePage
+          index={index}
+          snapshot={snapshot}
+          volumes={targetTree.volumes}
+          vParam={rV}
+          lang={settings.lang}
+        />
+      );
+    } else if (targetTree.loading && !activeVolume) {
+      page = <Spinner label={t.app.loadingToc} />;
+    } else if (!activeVolume || !chapterMeta) {
+      page = (
+        <div className="mx-auto max-w-md py-24 text-center">
+          <p className="text-lg font-medium">{t.app.chapterNotFound}</p>
+          <p className="mt-1.5 text-sm text-[var(--fg-muted)]">
+            {snapshotLabel(snapshot)} · {route.chapter ?? route.volume}
+          </p>
+          <div className="mt-6 flex justify-center gap-3 text-sm">
+            <a href={homeHref} className="rounded-lg border border-[var(--line)] px-3 py-1.5 hover:bg-[var(--bg-subtle)]">
+              {t.common.backToHome}
+            </a>
+            {route.v && (
+              <a
+                href={formatHash({ ...route, v: undefined, cmp: undefined })}
+                className="rounded-lg bg-[var(--accent)] px-3 py-1.5 text-white dark:text-[#141519]"
+              >
+                {t.app.switchToDefaultVersion}
+              </a>
+            )}
+          </div>
+        </div>
+      );
+    } else {
+      page = (
+        <ChapterPage
+          snapshot={snapshot}
+          manualVersion={defaultVersion}
+          chapter={chapterMeta}
+          bundle={target.bundle}
+          loading={contentLoading}
+          error={target.error ?? base.error}
+          settings={settings}
+          compare={compareState}
+          changedHere={changedHere}
+          prevChapter={chapterIdx > 0 ? chapters[chapterIdx - 1] : undefined}
+          nextChapter={chapterIdx >= 0 ? chapters[chapterIdx + 1] : undefined}
+          makePermalink={makePermalink}
+          chapterHref={(id) => chapterHref(activeVolume.id, id)}
+          onShowChanges={
+            parent ? () => go({ ...route, cmp: snapshotRef(parent), at: undefined }) : undefined
+          }
+          onInspect={onInspect}
+          onCopyLink={onCopyLink}
+          demoMode={demoMode}
+          dataVersion={dataVersion}
+          vParam={rV}
+        />
+      );
+    }
+
+    root = (
+      <div className="min-h-screen">
+        <TopBar
+          index={index}
+          snapshot={snapshot}
+          volumes={volumes}
+          activeVolumeId={activeVolume?.id}
+          chapterId={route.page === "chapter" ? route.chapter : undefined}
+          sections={route.page === "chapter" ? sections : undefined}
+          activeSectionId={route.page === "chapter" ? activeSectionId : null}
+          sectionHref={makePermalink}
+          homeHref={homeHref}
+          manualHref={manualHref}
+          referenceHref={referenceHref}
+          hideVersion={inReference || isRules}
+          architecturePicker={inReference ? (
+            <ArchitecturePicker route={route} catalog={catalog.data} onNavigate={go} />
+          ) : undefined}
+          demoMode={demoMode}
+          settings={settings}
+          onUpdateSettings={updateSetting}
+          onSelectSnapshot={(s) =>
+            go({ ...route, v: refOf(s), cmp: undefined, at: route.page === "chapter" ? (activeSectionId ?? undefined) : undefined })
+          }
+          canCompare={canCompare}
+          compare={compareBar}
+          onStartCompare={() =>
+            fallbackBase &&
+            fallbackBase.sha !== snapshot.sha &&
+            go({ ...route, cmp: snapshotRef(fallbackBase), at: activeSectionId ?? undefined })
+          }
+          onOpenSearch={() => setSearchOpen(true)}
+          onOpenMobileNav={() => setMobileNavOpen(true)}
+        />
+
+        {inReference ? page : (
+          <div className="mx-auto flex w-full max-w-[110rem]">
+            <BookNav
+              volumes={volumes}
+              activeVolumeId={activeVolume?.id}
+              activeChapterId={route.chapter}
+              sections={sections}
+              activeSectionId={activeSectionId}
+              inlineSections={settings.lang === "parallel" ? "always" : "below-xl"}
+              lang={settings.lang}
+              page={route.page === "chapter" ? "chapter" : isRules ? "rules" : "home"}
+              rulesHref={formatHash({ page: "rules", v: rV })}
+              chapterHref={chapterHref}
+              sectionHref={makePermalink}
+              mobileOpen={mobileNavOpen}
+              onCloseMobile={() => setMobileNavOpen(false)}
+              onSelectVolume={(v) => {
+                const vol = volumes.find((x) => x.id === v);
+                if (vol?.chapters[0]) go({ page: "chapter", volume: v, chapter: vol.chapters[0].id, v: rV });
+              }}
+            />
+
+            <main className="min-w-0 flex-1 pt-6 pr-[max(1rem,env(safe-area-inset-right))] pl-[max(1rem,env(safe-area-inset-left))] sm:px-10 sm:pt-10 lg:pt-14 xl:px-16">
+              {page}
+            </main>
+
+            {showRail && (
+              <aside
+                className={cx(
+                  "hidden w-60 shrink-0 pt-14 pr-6",
+                  settings.lang === "parallel" ? "2xl:block" : "xl:block",
+                )}
+              >
+                <PageToc
+                  sections={sections}
+                  activeId={activeSectionId}
+                  sectionHref={makePermalink}
+                  footer={
+                    <button
+                      type="button"
+                      onClick={() => window.scrollTo({ top: 0, behavior: "smooth" })}
+                      className="cursor-pointer text-[12.5px] text-[var(--fg-faint)] hover:text-[var(--fg)]"
+                    >
+                      ↑ {t.common.backToTop}
+                    </button>
+                  }
+                />
+              </aside>
+            )}
+          </div>
+        )}
+
+        {/* Floating change navigator in compare mode */}
+        {comparing && changeRows.length > 0 && !contentLoading && (
+          <div className="pop-in fixed bottom-[max(1.25rem,calc(env(safe-area-inset-bottom)+0.5rem))] left-1/2 z-30 flex max-w-[calc(100vw-1.5rem)] -translate-x-1/2 items-center gap-1 rounded-full border border-[var(--line)] bg-[var(--bg-elevated)] p-1 text-[13px] whitespace-nowrap shadow-[var(--shadow-pop)]">
+            <button
+              type="button"
+              onClick={prevChange}
+              title={t.app.prevChangeTitle}
+              aria-label={t.app.prevChangeAria}
+              className="inline-flex min-h-9 cursor-pointer items-center gap-1 rounded-full px-3.5 py-1.5 text-[var(--fg-muted)] hover:bg-[var(--bg-subtle)] hover:text-[var(--fg)] active:bg-[var(--bg-subtle)] sm:min-h-0 sm:px-3"
+            >
+              <ChevronUp className="h-4 w-4" /> <Kbd className="hidden sm:inline-flex">k</Kbd>
+            </button>
+            <span className="min-w-[3.5rem] px-1 text-center tabular-nums text-[var(--fg-muted)]">
+              {activeChangeIdx >= 0 ? activeChangeIdx + 1 : "–"} / {changeRows.length}
+            </span>
+            <button
+              type="button"
+              onClick={nextChange}
+              title={t.app.nextChangeTitle}
+              aria-label={t.app.nextChangeAria}
+              className="inline-flex min-h-9 cursor-pointer items-center gap-1 rounded-full px-3.5 py-1.5 text-[var(--fg-muted)] hover:bg-[var(--bg-subtle)] hover:text-[var(--fg)] active:bg-[var(--bg-subtle)] sm:min-h-0 sm:px-3"
+            >
+              <Kbd className="hidden sm:inline-flex">j</Kbd> <ChevronDown className="h-4 w-4" />
+            </button>
+          </div>
+        )}
+
+        {toast && (
+          <div className="pop-in fixed bottom-[max(5rem,calc(env(safe-area-inset-bottom)+4.25rem))] left-1/2 z-[70] max-w-[calc(100vw-2rem)] -translate-x-1/2 truncate rounded-full bg-[var(--fg)] px-4 py-2 text-center text-[13px] text-[var(--bg)] shadow-lg">
+            {toast}
+          </div>
+        )}
+
+        <SearchDialog
+          open={searchOpen}
+          demoMode={demoMode}
+          dataVersion={dataVersion}
+          lang={settings.lang}
+          route={route}
+          xlen={architecture?.width}
+          onClose={() => setSearchOpen(false)}
+          onNavigate={go}
+          onPick={(e: SearchEntry) =>
+            go({
+              page: "chapter",
+              volume: e.volume_id,
+              chapter: e.chapter_id,
+              v: findChapter(targetTree.volumes, e.volume_id, e.chapter_id) ? rV : undefined,
+              at: searchEntryAt(e),
+            })
+          }
+        />
+
+        <Inspector
+          unitId={inspectedUnitId}
+          block={inspectedBlock}
+          anchorId={inspectedAnchorId}
+          permalink={inspectedPermalink}
+          dataRepoUrl={index.data_repo_url}
+          upstreamRepoUrl={index.upstream_repo_url}
+          demoMode={demoMode}
+          dataVersion={dataVersion}
+          onClose={() => setInspectedUnitId(null)}
+        />
+      </div>
     );
   }
 
-  return (
-    <div className="min-h-screen">
-      <TopBar
-        index={index}
-        snapshot={snapshot}
-        volumes={volumes}
-        activeVolumeId={route.page === "tools" ? undefined : activeVolume?.id}
-        chapterId={route.page === "chapter" ? route.chapter : undefined}
-        sections={route.page === "chapter" ? sections : undefined}
-        activeSectionId={route.page === "chapter" ? activeSectionId : null}
-        sectionHref={makePermalink}
-        homeHref={homeHref}
-        toolsHref={toolsHref}
-        isToolsPage={route.page === "tools"}
-        demoMode={demoMode}
-        settings={settings}
-        onUpdateSettings={updateSetting}
-        onSelectVolume={(v) => {
-          const vol = volumes.find((x) => x.id === v);
-          if (vol?.chapters[0]) go({ page: "chapter", volume: v, chapter: vol.chapters[0].id, v: rV });
-        }}
-        onSelectSnapshot={(s) =>
-          go({ ...route, v: refOf(s), cmp: undefined, at: route.page === "chapter" ? (activeSectionId ?? undefined) : undefined })
-        }
-        canCompare={canCompare}
-        compare={compareBar}
-        onStartCompare={() =>
-          fallbackBase &&
-          fallbackBase.sha !== snapshot.sha &&
-          go({ ...route, cmp: snapshotRef(fallbackBase), at: activeSectionId ?? undefined })
-        }
-        onOpenSearch={() => setSearchOpen(true)}
-        onOpenMobileNav={() => setMobileNavOpen(true)}
-      />
-
-      <div className="mx-auto flex w-full max-w-[110rem]">
-        <div className={route.page === "tools" ? "lg:hidden" : undefined}>
-          <BookNav
-            volumes={volumes}
-            activeVolumeId={activeVolume?.id}
-            activeChapterId={route.chapter}
-            sections={sections}
-            activeSectionId={activeSectionId}
-            inlineSections={settings.lang === "parallel" ? "always" : "below-xl"}
-            lang={settings.lang}
-            page={route.page === "chapter" ? "chapter" : "home"}
-            chapterHref={chapterHref}
-            sectionHref={makePermalink}
-            mobileOpen={mobileNavOpen}
-            onCloseMobile={() => setMobileNavOpen(false)}
-            onSelectVolume={(v) => {
-              const vol = volumes.find((x) => x.id === v);
-              if (vol?.chapters[0]) go({ page: "chapter", volume: v, chapter: vol.chapters[0].id, v: rV });
-            }}
-          />
-        </div>
-
-        <main className="min-w-0 flex-1 pt-6 pr-[max(1rem,env(safe-area-inset-right))] pl-[max(1rem,env(safe-area-inset-left))] sm:px-10 sm:pt-10 lg:pt-14 xl:px-16">
-          {page}
-        </main>
-
-        {showRail && (
-          <aside
-            className={cx(
-              "hidden w-60 shrink-0 pt-14 pr-6",
-              settings.lang === "parallel" ? "2xl:block" : "xl:block",
-            )}
-          >
-            <PageToc
-              sections={sections}
-              activeId={activeSectionId}
-              sectionHref={makePermalink}
-              footer={
-                <button
-                  type="button"
-                  onClick={() => window.scrollTo({ top: 0, behavior: "smooth" })}
-                  className="cursor-pointer text-[12.5px] text-[var(--fg-faint)] hover:text-[var(--fg)]"
-                >
-                  ↑ 回到顶部
-                </button>
-              }
-            />
-          </aside>
-        )}
-      </div>
-
-      {/* Floating change navigator in compare mode */}
-      {comparing && changeRows.length > 0 && !contentLoading && (
-        <div className="pop-in fixed bottom-[max(1.25rem,calc(env(safe-area-inset-bottom)+0.5rem))] left-1/2 z-30 flex max-w-[calc(100vw-1.5rem)] -translate-x-1/2 items-center gap-1 rounded-full border border-[var(--line)] bg-[var(--bg-elevated)] p-1 text-[13px] whitespace-nowrap shadow-[var(--shadow-pop)]">
-          <button
-            type="button"
-            onClick={prevChange}
-            title="上一处变更 (k)"
-            aria-label="上一处变更"
-            className="inline-flex min-h-9 cursor-pointer items-center gap-1 rounded-full px-3.5 py-1.5 text-[var(--fg-muted)] hover:bg-[var(--bg-subtle)] hover:text-[var(--fg)] active:bg-[var(--bg-subtle)] sm:min-h-0 sm:px-3"
-          >
-            <ChevronUp className="h-4 w-4" /> <Kbd className="hidden sm:inline-flex">k</Kbd>
-          </button>
-          <span className="min-w-[3.5rem] px-1 text-center tabular-nums text-[var(--fg-muted)]">
-            {activeChangeIdx >= 0 ? activeChangeIdx + 1 : "–"} / {changeRows.length}
-          </span>
-          <button
-            type="button"
-            onClick={nextChange}
-            title="下一处变更 (j)"
-            aria-label="下一处变更"
-            className="inline-flex min-h-9 cursor-pointer items-center gap-1 rounded-full px-3.5 py-1.5 text-[var(--fg-muted)] hover:bg-[var(--bg-subtle)] hover:text-[var(--fg)] active:bg-[var(--bg-subtle)] sm:min-h-0 sm:px-3"
-          >
-            <Kbd className="hidden sm:inline-flex">j</Kbd> <ChevronDown className="h-4 w-4" />
-          </button>
-        </div>
-      )}
-
-      {toast && (
-        <div className="pop-in fixed bottom-[max(5rem,calc(env(safe-area-inset-bottom)+4.25rem))] left-1/2 z-[70] max-w-[calc(100vw-2rem)] -translate-x-1/2 truncate rounded-full bg-[var(--fg)] px-4 py-2 text-center text-[13px] text-[var(--bg)] shadow-lg">
-          {toast}
-        </div>
-      )}
-
-      <SearchDialog
-        open={searchOpen}
-        demoMode={demoMode}
-        dataVersion={dataVersion}
-        lang={settings.lang}
-        vParam={rV}
-        onClose={() => setSearchOpen(false)}
-        onNavigate={go}
-        onPick={(e: SearchEntry) =>
-          go({
-            page: "chapter",
-            volume: e.volume_id,
-            chapter: e.chapter_id,
-            v: findChapter(targetTree.volumes, e.volume_id, e.chapter_id) ? rV : undefined,
-            at: searchEntryAt(e),
-          })
-        }
-      />
-
-      <Inspector
-        unitId={inspectedUnitId}
-        block={inspectedBlock}
-        anchorId={inspectedAnchorId}
-        permalink={inspectedPermalink}
-        dataRepoUrl={index.data_repo_url}
-        upstreamRepoUrl={index.upstream_repo_url}
-        demoMode={demoMode}
-        dataVersion={dataVersion}
-        onClose={() => setInspectedUnitId(null)}
-      />
-    </div>
-  );
+  return <I18nProvider locale={locale}>{root}</I18nProvider>;
 };
 
 export default App;

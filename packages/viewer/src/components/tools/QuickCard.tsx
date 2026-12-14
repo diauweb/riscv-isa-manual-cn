@@ -2,100 +2,22 @@ import React, { useMemo, useRef } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Popover as RadixPopover } from "radix-ui";
 import { ArrowUpRight, BookOpen, Cpu, SlidersHorizontal, X } from "lucide-react";
-import type {
-  AnchorTarget,
-  ToolsCatalog,
-  ToolsCatalogCsr,
-  ToolsCatalogInst,
-  ToolsCsrField,
-} from "../../types";
+import type { ToolsCatalogCsr, ToolsCsrField } from "../../types";
 import { formatHash } from "../../lib/route";
-import { toolsCsrsQueryOptions, toolsInstDetailsQueryOptions } from "../../utils/dataClient";
+import { manualAnchorFallbackLink, manualEntry, manualSourceHref, primaryText } from "../../lib/reference";
+import { symbolRoute, type InlineSymbolMatch } from "../../lib/referenceSymbols";
+import type { ReadingLang } from "../../lib/settings";
+import { useI18n } from "../../lib/i18n";
+import { searchIndexQueryOptions, toolsCsrsQueryOptions, toolsInstDetailsQueryOptions } from "../../utils/dataClient";
+import { descriptionPreview } from "../reference/Prose";
+import { ShikiCode } from "../ShikiCode";
 import { cx } from "../ui";
 
-export type InlineSymbolMatch =
-  | { kind: "csr"; csr: ToolsCatalogCsr; fieldName?: string }
-  | { kind: "inst"; inst: ToolsCatalogInst };
-
-export interface SymbolIndex {
-  csrs: Map<string, ToolsCatalogCsr>;
-  insts: Map<string, ToolsCatalogInst>;
-}
+export { buildSymbolIndex, resolveInlineSymbol } from "../../lib/referenceSymbols";
 
 export interface QuickCardTarget {
   match: InlineSymbolMatch;
   anchorEl: HTMLElement;
-}
-
-const AMBIGUOUS_LOWERCASE_INSTS = new Set(["or", "and"]);
-const SYMBOL_RE = /^[A-Za-z][A-Za-z0-9._-]{1,28}$/;
-const FIELD_RE = /^[A-Za-z][A-Za-z0-9_]*$/;
-
-export function buildSymbolIndex(catalog: ToolsCatalog): SymbolIndex {
-  const csrs = new Map<string, ToolsCatalogCsr>();
-  for (const csr of catalog.csrs) {
-    const key = csr.name.toLowerCase();
-    // Prefer standard CSRs over debug DM collisions when looking up bare names.
-    if (!csrs.has(key) || csr.kind === "csr") {
-      csrs.set(key, csr);
-    }
-  }
-
-  const insts = new Map<string, ToolsCatalogInst>();
-  for (const inst of catalog.instructions) {
-    const key = inst.name.toLowerCase();
-    const prev = insts.get(key);
-    if (!prev || (!inst.xlen && prev.xlen) || (inst.xlen === 64 && prev.xlen === 32)) {
-      insts.set(key, inst);
-    }
-  }
-
-  return { csrs, insts };
-}
-
-export function resolveInlineSymbol(
-  rawText: string,
-  index: SymbolIndex,
-): InlineSymbolMatch | null {
-  const text = rawText.trim();
-  if (!text || !SYMBOL_RE.test(text)) return null;
-
-  const dotIdx = text.indexOf(".");
-  if (dotIdx > 0) {
-    const left = text.slice(0, dotIdx);
-    const right = text.slice(dotIdx + 1);
-    const csr = index.csrs.get(left.toLowerCase());
-    if (csr && FIELD_RE.test(right)) {
-      return { kind: "csr", csr, fieldName: right };
-    }
-  }
-
-  const lower = text.toLowerCase();
-  const csr = index.csrs.get(lower);
-  if (csr) {
-    return { kind: "csr", csr };
-  }
-
-  const inst = index.insts.get(lower);
-  if (inst) {
-    if (AMBIGUOUS_LOWERCASE_INSTS.has(lower) && text === lower) {
-      return null;
-    }
-    return { kind: "inst", inst };
-  }
-
-  return null;
-}
-
-function manualAnchorHref(anchor: AnchorTarget | undefined, vParam?: string): string | undefined {
-  if (!anchor) return undefined;
-  return formatHash({
-    page: "chapter",
-    volume: anchor.volume_id,
-    chapter: anchor.chapter_id,
-    v: vParam,
-    at: anchor.anchor_id || anchor.section_id,
-  });
 }
 
 function formatFieldLocation(field: ToolsCsrField): string {
@@ -118,6 +40,8 @@ interface QuickCardProps {
   target: QuickCardTarget | null;
   demoMode: boolean;
   dataVersion: string;
+  manualVersion: string;
+  lang?: ReadingLang;
   vParam?: string;
   onClose: () => void;
 }
@@ -126,9 +50,12 @@ export const QuickCard: React.FC<QuickCardProps> = ({
   target,
   demoMode,
   dataVersion,
+  manualVersion,
+  lang = "zh",
   vParam,
   onClose,
 }) => {
+  const { t } = useI18n();
   const virtualRef = useRef<HTMLElement | null>(null);
   virtualRef.current = target?.anchorEl ?? null;
 
@@ -143,6 +70,14 @@ export const QuickCard: React.FC<QuickCardProps> = ({
     ...toolsInstDetailsQueryOptions(demoMode, dataVersion),
     enabled: isInst,
   });
+  const search = useQuery({ ...searchIndexQueryOptions(demoMode, dataVersion), enabled: !!target });
+  const source = useMemo(() => {
+    const match = target?.match;
+    if (!match || !search.data) return;
+    return match.kind === "csr"
+      ? manualEntry(search.data, "registers", match.csr.name, match.csr.manual_anchor)
+      : manualEntry(search.data, "instructions", match.inst.name, match.inst.manual_anchor, match.inst.xlen ?? 64);
+  }, [target, search.data]);
 
   const csrDetail = useMemo(() => {
     if (!target || target.match.kind !== "csr") return undefined;
@@ -170,14 +105,13 @@ export const QuickCard: React.FC<QuickCardProps> = ({
   if (!target) return null;
 
   const { match } = target;
-  const toolHref =
-    match.kind === "csr"
-      ? formatHash({ page: "tools", tool: "csr", reg: match.csr.name, v: vParam })
-      : formatHash({ page: "tools", tool: "inst", q: match.inst.name, v: vParam });
-  const anchorHref = manualAnchorHref(
-    match.kind === "csr" ? match.csr.manual_anchor : match.inst.manual_anchor,
-    vParam,
-  );
+  const referenceHref = formatHash(symbolRoute({ v: vParam }, match));
+  const manualAnchor = match.kind === "csr" ? match.csr.manual_anchor : match.inst.manual_anchor;
+  const fallbackManual = manualAnchor && !source && (!search.isPending || manualAnchor.snapshot_ref)
+    ? manualAnchorFallbackLink(manualAnchor, manualVersion, lang, search.data)
+    : undefined;
+  const anchorHref = source ? manualSourceHref(source.entry, manualVersion) : fallbackManual?.href;
+  const targetManualVersion = source ? manualVersion : (fallbackManual?.targetVersion ?? manualVersion);
 
   return (
     <RadixPopover.Root open onOpenChange={(next) => !next && onClose()}>
@@ -233,13 +167,15 @@ export const QuickCard: React.FC<QuickCardProps> = ({
                 )}
               </div>
               <div className="mt-0.5 truncate text-[12px] text-[var(--fg-muted)]">
-                {match.kind === "csr" ? match.csr.long_name : match.inst.long_name}
+                {match.kind === "csr"
+                  ? primaryText(match.csr.long_name, match.csr.long_name_zh, lang)
+                  : primaryText(match.inst.long_name, match.inst.long_name_zh, lang)}
               </div>
             </div>
             <RadixPopover.Close asChild>
               <button
                 type="button"
-                aria-label="关闭速查卡片"
+                aria-label={t.quickCard.closeAria}
                 className="-mr-1 inline-flex h-6.5 w-6.5 shrink-0 cursor-pointer items-center justify-center rounded-md text-[var(--fg-faint)] hover:bg-[var(--bg-subtle)] hover:text-[var(--fg)]"
               >
                 <X className="h-3.5 w-3.5" />
@@ -252,9 +188,9 @@ export const QuickCard: React.FC<QuickCardProps> = ({
             {match.kind === "csr" ? (
               <>
                 <div className="flex flex-wrap gap-x-3 gap-y-1 text-[11.5px] text-[var(--fg-faint)]">
-                  <span>位宽：{String(match.csr.length)}</span>
-                  <span>可写：{match.csr.writable ? "是" : "只读"}</span>
-                  {match.csr.exts.length > 0 && <span>扩展：{match.csr.exts.join(", ")}</span>}
+                  <span>{t.quickCard.widthLabel}{String(match.csr.length)}</span>
+                  <span>{t.quickCard.writableLabel}{match.csr.writable ? t.quickCard.writableYes : t.quickCard.writableReadOnly}</span>
+                  {match.csr.exts.length > 0 && <span>{t.quickCard.extsLabel}{match.csr.exts.join(", ")}</span>}
                 </div>
 
                 {matchedField && (
@@ -267,9 +203,9 @@ export const QuickCard: React.FC<QuickCardProps> = ({
                         {formatFieldLocation(matchedField)} · {matchedField.type}
                       </span>
                     </div>
-                    {matchedField.description && (
+                    {(matchedField.description || matchedField.description_zh) && (
                       <p className="mt-1 line-clamp-3 leading-relaxed text-[var(--fg-muted)]">
-                        {matchedField.description}
+                        {descriptionPreview(matchedField, lang)}
                       </p>
                     )}
                     {matchedField.values && matchedField.values.length > 0 && (
@@ -289,18 +225,18 @@ export const QuickCard: React.FC<QuickCardProps> = ({
                 )}
 
                 {csrsQuery.isPending ? (
-                  <p className="text-[12px] text-[var(--fg-faint)]">正在加载位域详情…</p>
+                  <p className="text-[12px] text-[var(--fg-faint)]">{t.quickCard.loadingCsrDetail}</p>
                 ) : csrDetail ? (
                   <>
-                    {csrDetail.description && !matchedField && (
+                    {(csrDetail.description || csrDetail.description_zh) && !matchedField && (
                       <p className="line-clamp-3 leading-relaxed text-[var(--fg-muted)]">
-                        {csrDetail.description}
+                        {descriptionPreview(csrDetail, lang)}
                       </p>
                     )}
                     {previewFields.length > 0 && (
                       <div className="space-y-1">
                         <div className="text-[11px] font-medium text-[var(--fg-faint)]">
-                          位域概览（{previewFields.length}）
+                          {t.quickCard.fieldsOverview(previewFields.length)}
                         </div>
                         <div className="flex flex-wrap gap-1">
                           {previewFields.slice(0, 8).map((f) => {
@@ -336,18 +272,16 @@ export const QuickCard: React.FC<QuickCardProps> = ({
             ) : (
               <>
                 <div className="rounded-lg bg-[var(--bg-code)] px-2.5 py-1.5 font-mono text-[12px] text-[var(--fg)]">
-                  {match.inst.assembly
-                    ? `${match.inst.name} ${match.inst.assembly}`
-                    : match.inst.name}
+                  <ShikiCode language="riscv">{[match.inst.name, match.inst.assembly].filter(Boolean).join(" ")}</ShikiCode>
                 </div>
                 <div className="space-y-1">
-                  <div className="text-[11px] font-medium text-[var(--fg-faint)]">编码模式</div>
+                  <div className="text-[11px] font-medium text-[var(--fg-faint)]">{t.quickCard.encodingPattern}</div>
                   <div className="overflow-x-auto rounded border border-[var(--line)] bg-[var(--bg-subtle)]/50 px-2 py-1 font-mono text-[11px] tracking-wider text-[var(--fg-muted)]">
                     {match.inst.pattern}
                   </div>
                 </div>
                 {instDetailsQuery.isPending ? (
-                  <p className="text-[12px] text-[var(--fg-faint)]">正在加载指令详情…</p>
+                  <p className="text-[12px] text-[var(--fg-faint)]">{t.quickCard.loadingInstDetail}</p>
                 ) : instDetail ? (
                   <>
                     {instDetail.variables.length > 0 && (
@@ -363,9 +297,9 @@ export const QuickCard: React.FC<QuickCardProps> = ({
                         ))}
                       </div>
                     )}
-                    {instDetail.description && (
+                    {(instDetail.description || instDetail.description_zh) && (
                       <p className="line-clamp-3 leading-relaxed text-[var(--fg-muted)]">
-                        {instDetail.description}
+                        {descriptionPreview(instDetail, lang)}
                       </p>
                     )}
                   </>
@@ -377,11 +311,11 @@ export const QuickCard: React.FC<QuickCardProps> = ({
           {/* Footer actions */}
           <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--line)] bg-[var(--bg-subtle)]/40 px-3.5 py-2 text-[12px]">
             <a
-              href={toolHref}
+              href={referenceHref}
               onClick={onClose}
               className="inline-flex items-center gap-1 font-medium text-[var(--accent-fg)] hover:underline"
             >
-              <span>{match.kind === "csr" ? "在 CSR 计算器中打开" : "在指令编解码器中打开"}</span>
+              <span>{match.kind === "csr" ? t.quickCard.viewRegisterDef : t.quickCard.viewInstDef}</span>
               <ArrowUpRight className="h-3.5 w-3.5" />
             </a>
             {anchorHref && (
@@ -391,7 +325,7 @@ export const QuickCard: React.FC<QuickCardProps> = ({
                 className="inline-flex items-center gap-1 text-[var(--fg-muted)] hover:text-[var(--fg)]"
               >
                 <BookOpen className="h-3.5 w-3.5" />
-                <span>手册定义</span>
+                <span>{t.quickCard.manualLabel(targetManualVersion)}</span>
               </a>
             )}
           </div>

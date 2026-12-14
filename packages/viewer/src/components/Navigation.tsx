@@ -1,7 +1,8 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Dialog } from "radix-ui";
-import { Search, X } from "lucide-react";
+import { ClipboardCheck, Search, X } from "lucide-react";
 import type { ResolvedChapter, SiteVolume, VolumeId } from "../types";
+import { useI18n } from "../lib/i18n";
 import type { ReadingLang } from "../lib/settings";
 import {
   cleanChapterTitle,
@@ -55,7 +56,8 @@ interface BookNavProps {
   /** Show the active chapter's sections inline (when the right rail is hidden). */
   inlineSections: "always" | "below-xl";
   lang: ReadingLang;
-  page: "home" | "chapter";
+  page: "home" | "chapter" | "rules";
+  rulesHref: string;
   chapterHref: (volume: VolumeId, chapterId: string) => string;
   sectionHref: (sectionId: string) => string;
   mobileOpen: boolean;
@@ -79,6 +81,7 @@ const BookNavContent: React.FC<
   lang,
   page,
   chapterHref,
+  rulesHref,
   sectionHref,
   onCloseMobile,
   onSelectVolume,
@@ -86,6 +89,7 @@ const BookNavContent: React.FC<
   onChangeFilter,
   isMobileDrawer,
 }) => {
+  const { t } = useI18n();
   const listRef = useRef<HTMLDivElement>(null);
   const volume = volumes.find((v) => v.id === activeVolumeId) ?? volumes[0];
 
@@ -110,11 +114,20 @@ const BookNavContent: React.FC<
 
   return (
     <div className="flex h-full flex-col">
-      {isMobileDrawer && (
-        <div className="flex items-center gap-2 border-b border-[var(--line)] px-3 py-2">
-          {volumes.length > 1 ? (
+      {(isMobileDrawer || volumes.length > 1) && (
+        <div className="flex items-center gap-2 px-3 pt-3">
+          {volumes.length > 2 || (volumes.length > 1 && lang === "en") ? (
+            <select
+              aria-label={t.nav.selectVolumeAria}
+              className="h-9 min-w-0 flex-1 rounded-lg border border-[var(--line)] bg-[var(--bg-elevated)] px-2 text-[13px]"
+              value={volume?.id}
+              onChange={(event) => onSelectVolume(event.target.value as VolumeId)}
+            >
+              {volumes.map((vol) => <option key={vol.id} value={vol.id}>{shortVolumeLabel(vol, lang)}</option>)}
+            </select>
+          ) : volumes.length > 1 ? (
             <Segmented
-              ariaLabel="选择卷册"
+              ariaLabel={t.nav.selectVolumeAria}
               className="min-w-0 flex-1"
               value={volume?.id ?? "unpriv"}
               onChange={(v) => onSelectVolume(v as VolumeId)}
@@ -126,9 +139,11 @@ const BookNavContent: React.FC<
           ) : (
             <div className="flex-1" />
           )}
-          <IconButton onClick={onCloseMobile} aria-label="关闭目录" className="-mr-1">
-            <X className="h-4 w-4" />
-          </IconButton>
+          {isMobileDrawer && (
+            <IconButton onClick={onCloseMobile} aria-label={t.nav.closeDirectoryAria} className="-mr-1">
+              <X className="h-4 w-4" />
+            </IconButton>
+          )}
         </div>
       )}
 
@@ -141,14 +156,14 @@ const BookNavContent: React.FC<
             autoCorrect="off"
             autoCapitalize="none"
             spellCheck={false}
-            placeholder="筛选章节…"
+            placeholder={t.nav.filterChaptersPlaceholder}
             className="min-w-0 flex-1 bg-transparent outline-none placeholder:text-[var(--fg-faint)]"
           />
           {filter && (
             <button
               type="button"
               onClick={() => onChangeFilter("")}
-              aria-label="清除筛选"
+              aria-label={t.common.clearFilter}
               className="cursor-pointer p-0.5 text-[var(--fg-faint)] active:text-[var(--fg)]"
             >
               <X className="h-3.5 w-3.5" />
@@ -231,25 +246,52 @@ const BookNavContent: React.FC<
           })}
           {chapters.length === 0 && (
             <li className="px-3 py-6 text-center text-xs text-[var(--fg-faint)]">
-              没有匹配的章节
+              {t.nav.noMatchingChapters}
             </li>
           )}
         </ul>
       </div>
+      <a
+        href={rulesHref}
+        onClick={onCloseMobile}
+        aria-current={page === "rules" ? "page" : undefined}
+        className={cx(
+          "flex items-center gap-2 border-t border-[var(--line)] px-5 py-3 text-[13px] hover:text-[var(--accent-fg)]",
+          page === "rules" ? "font-medium text-[var(--accent-fg)]" : "text-[var(--fg-muted)]",
+        )}
+      >
+        <ClipboardCheck className="h-4 w-4" /> {t.nav.rulesLink}
+      </a>
     </div>
   );
 };
 
 export const BookNav: React.FC<BookNavProps> = (props) => {
+  const { t } = useI18n();
   const [filter, setFilter] = useState("");
-  const touchStart = useRef<{ x: number; y: number } | null>(null);
   const { mobileOpen, onCloseMobile } = props;
 
+  return (
+    <Directory title={t.nav.directoryTitle} mobileOpen={mobileOpen} onCloseMobile={onCloseMobile}>
+      {(mobile) => (
+        <BookNavContent {...props} filter={filter} onChangeFilter={setFilter} isMobileDrawer={mobile} />
+      )}
+    </Directory>
+  );
+};
+
+export function Directory({ title, mobileOpen, onCloseMobile, children }: {
+  title: string;
+  mobileOpen: boolean;
+  onCloseMobile: () => void;
+  children: (mobile: boolean) => React.ReactNode;
+}) {
+  const touchStart = useRef<{ x: number; y: number } | null>(null);
   return (
     <>
       <aside className="hidden w-[17rem] shrink-0 border-r border-[var(--line)] lg:block">
         <div className="sticky top-[var(--header-h)] h-[calc(100dvh-var(--header-h))]">
-          <BookNavContent {...props} filter={filter} onChangeFilter={setFilter} />
+          {children(false)}
         </div>
       </aside>
       <Dialog.Root open={mobileOpen} onOpenChange={(next) => !next && onCloseMobile()}>
@@ -274,13 +316,8 @@ export const BookNav: React.FC<BookNavProps> = (props) => {
             }}
             className="slide-in-left fixed inset-y-0 left-0 z-50 h-dvh w-[19.5rem] max-w-[86vw] bg-[var(--bg)] pt-[env(safe-area-inset-top)] pl-[env(safe-area-inset-left)] shadow-xl outline-none lg:hidden"
           >
-            <Dialog.Title className="sr-only">章节目录</Dialog.Title>
-            <BookNavContent
-              {...props}
-              filter={filter}
-              onChangeFilter={setFilter}
-              isMobileDrawer
-            />
+            <Dialog.Title className="sr-only">{title}</Dialog.Title>
+            {children(true)}
           </Dialog.Content>
         </Dialog.Portal>
       </Dialog.Root>

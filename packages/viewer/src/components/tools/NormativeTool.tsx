@@ -12,9 +12,11 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import type { AnchorTarget, TranslationStatus, VolumeId } from "../../types";
+import { VOLUME_META, type TranslationStatus, type VolumeId } from "../../types";
+import { formatManualAnchorHref } from "../../lib/anchors";
 import { formatHash, type Route } from "../../lib/route";
 import {
+  compareCanonicalExtOrder,
   exportNormativeCsv,
   exportNormativeMarkdown,
   exportParamsCsv,
@@ -23,13 +25,19 @@ import {
   filterParams,
 } from "../../lib/tools";
 import { toolsNormativeQueryOptions } from "../../utils/dataClient";
-import { Segmented, Spinner, cx } from "../ui";
+import { primaryText, referenceHref } from "../../lib/reference";
+import type { ReadingLang } from "../../lib/settings";
+import { useI18n } from "../../lib/i18n";
+import { descriptionPreview } from "../reference/Prose";
+import { Spinner, cx } from "../ui";
 
 interface NormativeToolProps {
   route: Route;
   demoMode: boolean;
   dataVersion: string;
+  manualVersion?: string;
   vParam?: string;
+  lang?: ReadingLang;
   onUpdateRoute: (patch: Partial<Route>, replace?: boolean) => void;
   onCopyShareLink: () => void;
   onNotify: (msg: string) => void;
@@ -38,26 +46,10 @@ interface NormativeToolProps {
 const STORAGE_KEY = "riscv-cn:normative-checked:v1";
 const PAGE_SIZE = 50;
 
-const VOLUME_LABELS: Record<VolumeId, string> = {
-  unpriv: "非特权架构卷",
-  priv: "特权架构卷",
-  profiles: "Profiles 规范",
-  debug: "调试规范",
-};
-
-const STATUS_BADGES: Record<TranslationStatus, { label: string; cls: string }> = {
-  approved: {
-    label: "已审校",
-    cls: "bg-[var(--add-bg)] text-[var(--add-line)] border-[var(--add-line)]/30",
-  },
-  machine: {
-    label: "机翻",
-    cls: "bg-[var(--accent-soft)] text-[var(--accent-fg)] border-[var(--accent)]/30",
-  },
-  untranslated: {
-    label: "未译",
-    cls: "bg-[var(--bg-subtle)] text-[var(--fg-faint)] border-[var(--line)]",
-  },
+const STATUS_BADGE_CLS: Record<TranslationStatus, string> = {
+  approved: "bg-[var(--add-bg)] text-[var(--add-line)] border-[var(--add-line)]/30",
+  machine: "bg-[var(--accent-soft)] text-[var(--accent-fg)] border-[var(--accent)]/30",
+  untranslated: "bg-[var(--bg-subtle)] text-[var(--fg-faint)] border-[var(--line)]",
 };
 
 function loadCheckedIds(): Set<string> {
@@ -96,31 +88,24 @@ function downloadFile(filename: string, content: string, mime: string): void {
   window.setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
-function anchorHref(anchor: AnchorTarget | undefined, vParam?: string): string | undefined {
-  if (!anchor) return undefined;
-  return formatHash({
-    page: "chapter",
-    volume: anchor.volume_id,
-    chapter: anchor.chapter_id,
-    v: vParam,
-    at: anchor.anchor_id || anchor.section_id,
-  });
-}
-
 export const NormativeTool: React.FC<NormativeToolProps> = ({
   route,
   demoMode,
   dataVersion,
+  manualVersion,
   vParam,
+  lang = "zh",
   onUpdateRoute,
   onCopyShareLink,
   onNotify,
 }) => {
-  const [subTab, setSubTab] = useState<"rules" | "params">("rules");
+  const { locale, t } = useI18n();
+  const baseManualVersion = manualVersion ?? vParam;
+  const showRules = route.page === "rules";
   const [statusFilter, setStatusFilter] = useState<TranslationStatus | "all">("all");
   const [checkFilter, setCheckFilter] = useState<"all" | "checked" | "unchecked">("all");
-  const [paramExtFilter, setParamExtFilter] = useState<string>("all");
-  const [paramTypeFilter, setParamTypeFilter] = useState<string>("all");
+  const paramExtFilter = route.ext ?? "all";
+  const paramTypeFilter = route.filter ?? "all";
   const [checkedIds, setCheckedIds] = useState<Set<string>>(() => loadCheckedIds());
   const [visibleLimit, setVisibleLimit] = useState(PAGE_SIZE);
   const [copiedMd, setCopiedMd] = useState(false);
@@ -130,23 +115,27 @@ export const NormativeTool: React.FC<NormativeToolProps> = ({
   const keyword = route.q ?? "";
 
   const normQuery = useQuery(toolsNormativeQueryOptions(demoMode, dataVersion));
-  const rules = normQuery.data?.rules ?? [];
-  const params = normQuery.data?.params ?? [];
+  const rules = showRules ? normQuery.data?.rules ?? [] : [];
+  const params = showRules ? [] : normQuery.data?.params ?? [];
 
   useEffect(() => {
-    saveCheckedIds(checkedIds);
-  }, [checkedIds]);
+    if (showRules) saveCheckedIds(checkedIds);
+  }, [checkedIds, showRules]);
 
   const availableChapters = useMemo(() => {
     const map = new Map<string, string>();
     for (const r of rules) {
       if (volFilter !== "all" && r.volume_id !== volFilter) continue;
       if (!map.has(r.chapter_id)) {
-        map.set(r.chapter_id, r.chapter_title_zh || r.chapter_title_en || r.chapter_id);
+        const title =
+          locale === "en"
+            ? (r.chapter_title_en || r.chapter_title_zh || r.chapter_id)
+            : (r.chapter_title_zh || r.chapter_title_en || r.chapter_id);
+        map.set(r.chapter_id, title);
       }
     }
-    return [...map.entries()].sort((a, b) => a[1].localeCompare(b[1], "zh-CN"));
-  }, [rules, volFilter]);
+    return [...map.entries()].sort((a, b) => a[1].localeCompare(b[1], locale === "en" ? "en" : "zh-CN"));
+  }, [rules, volFilter, locale]);
 
   const filteredRules = useMemo(
     () =>
@@ -166,7 +155,7 @@ export const NormativeTool: React.FC<NormativeToolProps> = ({
     for (const p of params) {
       for (const e of p.exts) set.add(e);
     }
-    return [...set].sort((a, b) => a.localeCompare(b));
+    return [...set].sort(compareCanonicalExtOrder);
   }, [params]);
 
   const paramTypes = useMemo(() => {
@@ -205,62 +194,63 @@ export const NormativeTool: React.FC<NormativeToolProps> = ({
       for (const r of filteredRules) next.add(r.id);
       return next;
     });
-    onNotify(`已勾选当前筛选的 ${filteredRules.length} 条规则`);
+    onNotify(t.normative.checkAllFilteredToast(filteredRules.length));
   };
 
   const clearChecked = () => {
     setCheckedIds(new Set());
-    onNotify("已清空全部勾选记录");
+    onNotify(t.normative.clearCheckedToast);
   };
 
   const handleExportMd = () => {
-    if (subTab === "rules") {
-      const md = exportNormativeMarkdown(filteredRules, { checkedIds, includeEnglish: true });
+    if (showRules) {
+      const md = exportNormativeMarkdown(filteredRules, { checkedIds, includeEnglish: true, locale });
       downloadFile("riscv-normative-checklist.md", md, "text/markdown;charset=utf-8");
-      onNotify(`已导出 ${filteredRules.length} 条规范条款 (Markdown)`);
+      onNotify(t.normative.exportRulesMdToast(filteredRules.length));
     } else {
-      const md = exportParamsMarkdown(filteredParams);
+      const md = exportParamsMarkdown(filteredParams, { lang, locale });
       downloadFile("riscv-implementation-params.md", md, "text/markdown;charset=utf-8");
-      onNotify(`已导出 ${filteredParams.length} 项实现参数 (Markdown)`);
+      onNotify(t.normative.exportParamsMdToast(filteredParams.length));
     }
   };
 
   const handleExportCsv = () => {
-    if (subTab === "rules") {
+    if (showRules) {
       const csv = exportNormativeCsv(filteredRules, { checkedIds, bom: true });
       downloadFile("riscv-normative-checklist.csv", csv, "text/csv;charset=utf-8");
-      onNotify(`已导出 ${filteredRules.length} 条规范条款 (CSV)`);
+      onNotify(t.normative.exportRulesCsvToast(filteredRules.length));
     } else {
       const csv = exportParamsCsv(filteredParams, { bom: true });
       downloadFile("riscv-implementation-params.csv", csv, "text/csv;charset=utf-8");
-      onNotify(`已导出 ${filteredParams.length} 项实现参数 (CSV)`);
+      onNotify(t.normative.exportParamsCsvToast(filteredParams.length));
     }
   };
 
   const handleCopyMd = async () => {
     const md =
-      subTab === "rules"
-        ? exportNormativeMarkdown(filteredRules, { checkedIds, includeEnglish: true })
-        : exportParamsMarkdown(filteredParams);
+      showRules
+        ? exportNormativeMarkdown(filteredRules, { checkedIds, includeEnglish: true, locale })
+        : exportParamsMarkdown(filteredParams, { lang, locale });
     try {
       await navigator.clipboard.writeText(md);
       setCopiedMd(true);
-      onNotify("已复制 Markdown 清单");
+      onNotify(t.normative.copyMdToast);
       window.setTimeout(() => setCopiedMd(false), 1400);
     } catch {
-      onNotify("复制失败，请尝试导出文件");
+      onNotify(t.normative.copyMdErrorToast);
     }
   };
 
   if (normQuery.isPending) {
-    return <Spinner label="正在加载规范性条款与实现参数…" />;
+    return <Spinner label={t.normative.loadingData} />;
   }
 
   if (normQuery.error) {
     return (
       <div className="rounded-2xl border border-[var(--del-line)]/30 bg-[var(--del-bg)] p-6 text-center text-sm text-[var(--del-line)]">
-        加载规范性条款数据失败：
-        {normQuery.error instanceof Error ? normQuery.error.message : String(normQuery.error)}
+        {t.normative.loadError(
+          normQuery.error instanceof Error ? normQuery.error.message : String(normQuery.error),
+        )}
       </div>
     );
   }
@@ -271,21 +261,10 @@ export const NormativeTool: React.FC<NormativeToolProps> = ({
       <section className="space-y-3.5 rounded-2xl border border-[var(--line)] bg-[var(--bg-elevated)] p-4 sm:p-5">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex flex-wrap items-center gap-3">
-            <Segmented
-              ariaLabel="核查表视图"
-              value={subTab}
-              onChange={(v) => {
-                setSubTab(v);
-                setVisibleLimit(PAGE_SIZE);
-              }}
-              options={[
-                { value: "rules", label: `规范性条款 (${rules.length})` },
-                { value: "params", label: `实现参数 (${params.length})` },
-              ]}
-            />
-            {subTab === "rules" && (
+            {!showRules && <span className="text-sm text-[var(--fg-muted)]">{t.normative.paramsTotal(filteredParams.length)}</span>}
+            {showRules && (
               <span className="text-[12.5px] text-[var(--fg-muted)]">
-                本地核查进度：
+                {t.normative.checkedCountPrefix}{" "}
                 <strong className="font-mono text-[var(--accent-fg)]">
                   {checkedInFiltered}/{filteredRules.length}
                 </strong>
@@ -300,7 +279,7 @@ export const NormativeTool: React.FC<NormativeToolProps> = ({
               className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-lg border border-[var(--line)] px-2.5 text-[12px] text-[var(--fg-muted)] hover:border-[var(--line-strong)] hover:bg-[var(--bg-subtle)] hover:text-[var(--fg)]"
             >
               {copiedMd ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
-              <span>复制 MD</span>
+              <span>{t.normative.copyMd}</span>
             </button>
             <button
               type="button"
@@ -308,7 +287,7 @@ export const NormativeTool: React.FC<NormativeToolProps> = ({
               className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-lg border border-[var(--line)] px-2.5 text-[12px] text-[var(--fg-muted)] hover:border-[var(--line-strong)] hover:bg-[var(--bg-subtle)] hover:text-[var(--fg)]"
             >
               <Download className="h-3.5 w-3.5" />
-              <span>Markdown</span>
+              <span>{t.normative.markdownBtn}</span>
             </button>
             <button
               type="button"
@@ -316,16 +295,17 @@ export const NormativeTool: React.FC<NormativeToolProps> = ({
               className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-lg border border-[var(--line)] px-2.5 text-[12px] text-[var(--fg-muted)] hover:border-[var(--line-strong)] hover:bg-[var(--bg-subtle)] hover:text-[var(--fg)]"
             >
               <Download className="h-3.5 w-3.5" />
-              <span>CSV</span>
+              <span>{t.normative.csvBtn}</span>
             </button>
-            <button
+            {showRules && <button
+              aria-label={t.normative.copyShareAria}
               type="button"
               onClick={onCopyShareLink}
               className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-lg border border-[var(--line)] px-2.5 text-[12px] text-[var(--fg-muted)] hover:border-[var(--line-strong)] hover:bg-[var(--bg-subtle)] hover:text-[var(--fg)]"
             >
               <Link2 className="h-3.5 w-3.5" />
-              <span className="hidden sm:inline">分享</span>
-            </button>
+              <span className="hidden sm:inline">{t.normative.shareBtn}</span>
+            </button>}
           </div>
         </div>
 
@@ -341,9 +321,9 @@ export const NormativeTool: React.FC<NormativeToolProps> = ({
                 onUpdateRoute({ q: e.target.value || undefined }, true);
               }}
               placeholder={
-                subTab === "rules"
-                  ? "搜索条款 ID、中英文正文、章节或标签…"
-                  : "搜索参数名、扩展或说明…"
+                showRules
+                  ? t.normative.searchRulesPlaceholder
+                  : t.normative.searchParamsPlaceholder
               }
               className="min-w-0 flex-1 bg-transparent outline-none placeholder:text-[var(--fg-faint)]"
             />
@@ -351,7 +331,7 @@ export const NormativeTool: React.FC<NormativeToolProps> = ({
               <button
                 type="button"
                 onClick={() => onUpdateRoute({ q: undefined }, true)}
-                aria-label="清空搜索"
+                aria-label={t.normative.clearSearchAria}
                 className="cursor-pointer text-[var(--fg-faint)] hover:text-[var(--fg)]"
               >
                 <X className="h-3.5 w-3.5" />
@@ -359,28 +339,28 @@ export const NormativeTool: React.FC<NormativeToolProps> = ({
             )}
           </label>
 
-          {subTab === "rules" ? (
+          {showRules ? (
             <>
               <select
-                aria-label="按卷筛选"
+                aria-label={t.normative.filterByVolAria}
                 value={volFilter}
                 onChange={(e) => {
                   const v = e.target.value;
                   setVisibleLimit(PAGE_SIZE);
                   onUpdateRoute({ vol: v === "all" ? undefined : v, ch: undefined }, true);
                 }}
-                className="h-8.5 rounded-lg border border-[var(--line)] bg-[var(--bg)] px-2.5 text-[12.5px] text-[var(--fg)] outline-none focus:border-[var(--accent)]"
+                className="h-8.5 max-w-full rounded-lg border border-[var(--line)] bg-[var(--bg)] px-2.5 text-[12.5px] text-[var(--fg)] outline-none focus:border-[var(--accent)]"
               >
-                <option value="all">全部卷册</option>
-                {(Object.keys(VOLUME_LABELS) as VolumeId[]).map((vid) => (
+                <option value="all">{t.normative.allVolumesOption}</option>
+                {(Object.keys(VOLUME_META) as VolumeId[]).map((vid) => (
                   <option key={vid} value={vid}>
-                    {VOLUME_LABELS[vid]}
+                    {locale === "en" ? VOLUME_META[vid].title_en : VOLUME_META[vid].title_zh}
                   </option>
                 ))}
               </select>
 
               <select
-                aria-label="按章节筛选"
+                aria-label={t.normative.filterByChapAria}
                 value={chFilter}
                 onChange={(e) => {
                   const ch = e.target.value;
@@ -389,7 +369,7 @@ export const NormativeTool: React.FC<NormativeToolProps> = ({
                 }}
                 className="h-8.5 max-w-[14rem] rounded-lg border border-[var(--line)] bg-[var(--bg)] px-2.5 text-[12.5px] text-[var(--fg)] outline-none focus:border-[var(--accent)]"
               >
-                <option value="all">全部章节 ({availableChapters.length})</option>
+                <option value="all">{t.normative.allChaptersOption(availableChapters.length)}</option>
                 {availableChapters.map(([id, title]) => (
                   <option key={id} value={id}>
                     {title}
@@ -398,46 +378,46 @@ export const NormativeTool: React.FC<NormativeToolProps> = ({
               </select>
 
               <select
-                aria-label="按翻译状态筛选"
+                aria-label={t.normative.filterByStatusAria}
                 value={statusFilter}
                 onChange={(e) => {
                   setStatusFilter(e.target.value as TranslationStatus | "all");
                   setVisibleLimit(PAGE_SIZE);
                 }}
-                className="h-8.5 rounded-lg border border-[var(--line)] bg-[var(--bg)] px-2.5 text-[12.5px] text-[var(--fg)] outline-none focus:border-[var(--accent)]"
+                className="h-8.5 max-w-full rounded-lg border border-[var(--line)] bg-[var(--bg)] px-2.5 text-[12.5px] text-[var(--fg)] outline-none focus:border-[var(--accent)]"
               >
-                <option value="all">全部翻译状态</option>
-                <option value="approved">已审校</option>
-                <option value="machine">机器翻译</option>
-                <option value="untranslated">未翻译</option>
+                <option value="all">{t.normative.allStatusOption}</option>
+                <option value="approved">{t.common.status.approved}</option>
+                <option value="machine">{t.common.status.machine}</option>
+                <option value="untranslated">{t.common.status.untranslated}</option>
               </select>
 
               <select
-                aria-label="按勾选状态筛选"
+                aria-label={t.normative.filterByCheckAria}
                 value={checkFilter}
                 onChange={(e) => {
                   setCheckFilter(e.target.value as "all" | "checked" | "unchecked");
                   setVisibleLimit(PAGE_SIZE);
                 }}
-                className="h-8.5 rounded-lg border border-[var(--line)] bg-[var(--bg)] px-2.5 text-[12.5px] text-[var(--fg)] outline-none focus:border-[var(--accent)]"
+                className="h-8.5 max-w-full rounded-lg border border-[var(--line)] bg-[var(--bg)] px-2.5 text-[12.5px] text-[var(--fg)] outline-none focus:border-[var(--accent)]"
               >
-                <option value="all">全部核查项</option>
-                <option value="checked">仅已勾选</option>
-                <option value="unchecked">仅未勾选</option>
+                <option value="all">{t.normative.allRulesOption}</option>
+                <option value="checked">{t.normative.checkedOnlyOption}</option>
+                <option value="unchecked">{t.normative.uncheckedOnlyOption}</option>
               </select>
             </>
           ) : (
             <>
               <select
-                aria-label="按扩展筛选参数"
+                aria-label={t.normative.filterParamExtAria}
                 value={paramExtFilter}
                 onChange={(e) => {
-                  setParamExtFilter(e.target.value);
+                  onUpdateRoute({ ext: e.target.value === "all" ? undefined : e.target.value });
                   setVisibleLimit(PAGE_SIZE);
                 }}
-                className="h-8.5 rounded-lg border border-[var(--line)] bg-[var(--bg)] px-2.5 text-[12.5px] text-[var(--fg)] outline-none focus:border-[var(--accent)]"
+                className="h-8.5 max-w-full rounded-lg border border-[var(--line)] bg-[var(--bg)] px-2.5 text-[12.5px] text-[var(--fg)] outline-none focus:border-[var(--accent)]"
               >
-                <option value="all">全部扩展 ({paramExts.length})</option>
+                <option value="all">{t.normative.allExtsOption(paramExts.length)}</option>
                 {paramExts.map((ext) => (
                   <option key={ext} value={ext}>
                     {ext}
@@ -446,18 +426,18 @@ export const NormativeTool: React.FC<NormativeToolProps> = ({
               </select>
 
               <select
-                aria-label="按类型筛选参数"
+                aria-label={t.normative.filterParamTypeAria}
                 value={paramTypeFilter}
                 onChange={(e) => {
-                  setParamTypeFilter(e.target.value);
+                  onUpdateRoute({ filter: e.target.value === "all" ? undefined : e.target.value });
                   setVisibleLimit(PAGE_SIZE);
                 }}
-                className="h-8.5 rounded-lg border border-[var(--line)] bg-[var(--bg)] px-2.5 text-[12.5px] text-[var(--fg)] outline-none focus:border-[var(--accent)]"
+                className="h-8.5 max-w-full rounded-lg border border-[var(--line)] bg-[var(--bg)] px-2.5 text-[12.5px] text-[var(--fg)] outline-none focus:border-[var(--accent)]"
               >
-                <option value="all">全部类型</option>
-                {paramTypes.map((t) => (
-                  <option key={t} value={t}>
-                    {t}
+                <option value="all">{t.normative.allTypesOption}</option>
+                {paramTypes.map((tp) => (
+                  <option key={tp} value={tp}>
+                    {tp}
                   </option>
                 ))}
               </select>
@@ -466,10 +446,10 @@ export const NormativeTool: React.FC<NormativeToolProps> = ({
         </div>
 
         {/* Checklist bulk actions */}
-        {subTab === "rules" && (
+        {showRules && (
           <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--line)] pt-2.5 text-[12px] text-[var(--fg-faint)]">
             <span>
-              勾选状态自动保存在本地浏览器（localStorage），导出 Markdown / CSV 时将同步保留勾选标记
+              {t.normative.exportKeepsCheckedHint}
             </span>
             <div className="flex items-center gap-2">
               {filteredRules.length > 0 && (
@@ -479,7 +459,7 @@ export const NormativeTool: React.FC<NormativeToolProps> = ({
                   className="inline-flex cursor-pointer items-center gap-1 rounded-md px-2 py-1 text-[var(--fg-muted)] hover:bg-[var(--bg-subtle)] hover:text-[var(--fg)]"
                 >
                   <CheckSquare className="h-3.5 w-3.5" />
-                  <span>勾选当前结果</span>
+                  <span>{t.normative.checkAllFiltered}</span>
                 </button>
               )}
               {checkedIds.size > 0 && (
@@ -489,7 +469,7 @@ export const NormativeTool: React.FC<NormativeToolProps> = ({
                   className="inline-flex cursor-pointer items-center gap-1 rounded-md px-2 py-1 text-[var(--del-line)] hover:bg-[var(--del-bg)]"
                 >
                   <Trash2 className="h-3.5 w-3.5" />
-                  <span>清空已勾选 ({checkedIds.size})</span>
+                  <span>{t.normative.clearChecked(checkedIds.size)}</span>
                 </button>
               )}
             </div>
@@ -498,16 +478,20 @@ export const NormativeTool: React.FC<NormativeToolProps> = ({
       </section>
 
       {/* Content list */}
-      {subTab === "rules" ? (
+      {showRules ? (
         <section className="space-y-2.5">
           {filteredRules.slice(0, visibleLimit).map((rule) => {
             const checked = checkedIds.has(rule.id);
-            const st = STATUS_BADGES[rule.status];
+            const stCls = STATUS_BADGE_CLS[rule.status];
+            const stLabel = t.common.statusShort[rule.status];
+            const volMeta = VOLUME_META[rule.volume_id];
+            const volLabel = locale === "en" ? (volMeta?.title_en ?? rule.volume_id) : (volMeta?.title_zh ?? rule.volume_id);
+            const chapLabel = locale === "en" ? (rule.chapter_title_en || rule.chapter_title_zh) : (rule.chapter_title_zh || rule.chapter_title_en);
             const manualHref = formatHash({
               page: "chapter",
               volume: rule.volume_id,
               chapter: rule.chapter_id,
-              v: vParam,
+              v: baseManualVersion,
               at: rule.anchor_id,
             });
             return (
@@ -524,7 +508,7 @@ export const NormativeTool: React.FC<NormativeToolProps> = ({
                   <button
                     type="button"
                     onClick={() => toggleRule(rule.id)}
-                    aria-label={checked ? `取消勾选 ${rule.id}` : `勾选 ${rule.id}`}
+                    aria-label={checked ? t.normative.uncheckRuleAria(rule.id) : t.normative.checkRuleAria(rule.id)}
                     className="mt-0.5 shrink-0 cursor-pointer text-[var(--fg-muted)] hover:text-[var(--accent-fg)]"
                   >
                     {checked ? (
@@ -537,20 +521,19 @@ export const NormativeTool: React.FC<NormativeToolProps> = ({
                   <div className="min-w-0 flex-1 space-y-2">
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="flex flex-wrap items-center gap-1.5">
-                        <code className="font-mono text-[13px] font-semibold text-[var(--fg)]">
+                        <code className="break-all font-mono text-[13px] font-semibold text-[var(--fg)]">
                           {rule.id}
                         </code>
                         <span
                           className={cx(
                             "rounded border px-1.5 py-0.5 text-[10.5px] font-medium",
-                            st.cls,
+                            stCls,
                           )}
                         >
-                          {st.label}
+                          {stLabel}
                         </span>
                         <span className="text-[11.5px] text-[var(--fg-faint)]">
-                          {VOLUME_LABELS[rule.volume_id]} ·{" "}
-                          {rule.chapter_title_zh || rule.chapter_title_en}
+                          {volLabel} · {chapLabel}
                         </span>
                       </div>
 
@@ -559,14 +542,14 @@ export const NormativeTool: React.FC<NormativeToolProps> = ({
                         className="inline-flex shrink-0 items-center gap-1 text-[12px] font-medium text-[var(--accent-fg)] hover:underline"
                       >
                         <BookOpen className="h-3.5 w-3.5" />
-                        <span>在手册中查看</span>
+                        <span>{t.normative.viewInManual}</span>
                       </a>
                     </div>
 
                     <div className="grid grid-cols-1 gap-2.5 lg:grid-cols-2">
                       <div className="text-[13.5px] leading-relaxed text-[var(--fg)]" lang="zh-CN">
                         {rule.zh_text || (
-                          <span className="italic text-[var(--fg-faint)]">（暂未翻译）</span>
+                          <span className="italic text-[var(--fg-faint)]">{t.normative.ruleUntranslatedPlaceholder}</span>
                         )}
                       </div>
                       <div
@@ -584,7 +567,7 @@ export const NormativeTool: React.FC<NormativeToolProps> = ({
 
           {filteredRules.length === 0 && (
             <div className="rounded-2xl border border-[var(--line)] bg-[var(--bg-elevated)] py-12 text-center text-[13.5px] text-[var(--fg-faint)]">
-              没有符合筛选条件的规范性条款
+              {t.normative.noMatchingRules}
             </div>
           )}
 
@@ -595,7 +578,7 @@ export const NormativeTool: React.FC<NormativeToolProps> = ({
                 onClick={() => setVisibleLimit((n) => n + PAGE_SIZE)}
                 className="cursor-pointer rounded-lg border border-[var(--line)] bg-[var(--bg-elevated)] px-5 py-2 text-[13px] text-[var(--fg-muted)] hover:bg-[var(--bg-subtle)] hover:text-[var(--fg)]"
               >
-                加载更多（剩余 {filteredRules.length - visibleLimit} 条）
+                {t.normative.loadMoreRules(filteredRules.length - visibleLimit)}
               </button>
             </div>
           )}
@@ -603,34 +586,36 @@ export const NormativeTool: React.FC<NormativeToolProps> = ({
       ) : (
         <section className="rounded-2xl border border-[var(--line)] bg-[var(--bg-elevated)] p-4 sm:p-5">
           <div className="overflow-x-auto">
-            <table className="w-full border-collapse text-left text-[13px]">
+            <table className="ref-parameter-table w-full border-collapse text-left text-[13px]">
               <thead>
                 <tr className="border-b border-[var(--line)] text-[11.5px] text-[var(--fg-faint)]">
-                  <th className="py-2 pr-3 font-medium">参数名</th>
-                  <th className="py-2 pr-3 font-medium">扩展</th>
-                  <th className="py-2 pr-3 font-medium">类型与取值约束</th>
-                  <th className="py-2 pr-3 font-medium">说明 (UDB English)</th>
-                  <th className="py-2 text-right font-medium">手册</th>
+                  <th className="py-2 pr-3 font-medium">{t.normative.colParamName}</th>
+                  <th className="py-2 pr-3 font-medium">{t.normative.colExts}</th>
+                  <th className="py-2 pr-3 font-medium">{t.normative.colTypeConstraints}</th>
+                  <th className="py-2 pr-3 font-medium">{lang === "en" ? t.normative.colDescEn : t.normative.colDesc}</th>
+                  <th className="py-2 text-right font-medium">{t.normative.colManual}</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-[var(--line)]">
                 {filteredParams.slice(0, visibleLimit).map((p) => {
-                  const href = anchorHref(p.manual_anchor, vParam);
+                  const href = formatManualAnchorHref(p.manual_anchor, baseManualVersion);
+                  const paramLongName = primaryText(p.long_name, p.long_name_zh, lang);
+                  const hasZhDesc = lang !== "en" && Boolean(p.description_zh_html || p.description_zh);
                   return (
                     <tr key={p.name} className="align-top hover:bg-[var(--bg-subtle)]/45">
                       <td className="py-2.5 pr-3">
-                        <code className="font-mono text-[12.5px] font-semibold text-[var(--fg)]">
-                          {p.name}
-                        </code>
-                        {p.long_name && p.long_name !== "TODO" && (
+                        <a href={referenceHref(route, "parameters", p.name)} className="ref-text-link">
+                          <code>{p.name}</code>
+                        </a>
+                        {paramLongName && paramLongName !== p.name && paramLongName !== "TODO" && (
                           <div className="mt-0.5 text-[11.5px] text-[var(--fg-faint)]">
-                            {p.long_name}
+                            {paramLongName}
                           </div>
                         )}
                       </td>
                       <td className="py-2.5 pr-3">
                         <div className="flex flex-wrap gap-1">
-                          {p.exts.map((e) => (
+                          {[...p.exts].sort(compareCanonicalExtOrder).map((e) => (
                             <span
                               key={e}
                               className="rounded bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--fg-muted)]"
@@ -641,18 +626,19 @@ export const NormativeTool: React.FC<NormativeToolProps> = ({
                         </div>
                       </td>
                       <td className="py-2.5 pr-3 font-mono text-[12px] text-[var(--accent-fg)]">
-                        {p.schema_summary || p.schema_type}
+                        {p.schema_type === "unknown" ? t.normative.paramUnspecified : p.schema_summary || p.schema_type}
                       </td>
                       <td
                         className="max-w-[26rem] py-2.5 pr-3 text-[12.5px] leading-relaxed text-[var(--fg-muted)]"
-                        lang="en"
+                        lang={hasZhDesc ? "zh-CN" : "en"}
                       >
-                        {p.description || "—"}
+                        {descriptionPreview(p, lang) || "—"}
                       </td>
                       <td className="py-2.5 text-right">
                         {href ? (
                           <a
                             href={href}
+                            aria-label={t.normative.viewParamInManualAria(p.name)}
                             className="inline-flex items-center gap-1 text-[12px] text-[var(--accent-fg)] hover:underline"
                           >
                             <BookOpen className="h-3.5 w-3.5" />
@@ -669,7 +655,7 @@ export const NormativeTool: React.FC<NormativeToolProps> = ({
 
             {filteredParams.length === 0 && (
               <p className="py-10 text-center text-[13px] text-[var(--fg-faint)]">
-                没有匹配的实现参数
+                {t.normative.noMatchingParams}
               </p>
             )}
             {filteredParams.length > visibleLimit && (
@@ -679,7 +665,7 @@ export const NormativeTool: React.FC<NormativeToolProps> = ({
                   onClick={() => setVisibleLimit((n) => n + PAGE_SIZE)}
                   className="cursor-pointer rounded-lg border border-[var(--line)] px-4 py-1.5 text-[12.5px] text-[var(--fg-muted)] hover:bg-[var(--bg-subtle)] hover:text-[var(--fg)]"
                 >
-                  加载更多（剩余 {filteredParams.length - visibleLimit} 项）
+                  {t.normative.loadMoreParams(filteredParams.length - visibleLimit)}
                 </button>
               </div>
             )}
@@ -689,3 +675,5 @@ export const NormativeTool: React.FC<NormativeToolProps> = ({
     </div>
   );
 };
+
+export default NormativeTool;

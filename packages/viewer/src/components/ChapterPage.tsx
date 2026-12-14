@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { useQuery } from "@tanstack/react-query";
 import {
   AlertCircle,
+  ClipboardCheck,
   ArrowLeft,
   ArrowRight,
   GitCommitHorizontal,
@@ -16,6 +17,7 @@ import {
   type SiteSnapshot,
 } from "../types";
 import type { ReaderSettings } from "../lib/settings";
+import { useI18n } from "../lib/i18n";
 import {
   bundleProgress,
   cleanChapterTitle,
@@ -23,6 +25,7 @@ import {
   formatTocChapterTitle,
   shortSha,
 } from "../lib/snapshots";
+import { formatHash } from "../lib/route";
 import { toolsCatalogQueryOptions } from "../utils/dataClient";
 import { DocBlock } from "./DocBlock";
 import { CompareBody } from "./CompareBody";
@@ -45,6 +48,7 @@ export interface CompareState {
 
 interface ChapterPageProps {
   snapshot: SiteSnapshot;
+  manualVersion: string;
   chapter: SiteChapter;
   bundle: ResolvedChapter | null;
   loading: boolean;
@@ -66,31 +70,28 @@ interface ChapterPageProps {
 }
 
 const ProgressMeter: React.FC<{ bundle: ResolvedChapter }> = ({ bundle }) => {
+  const { t } = useI18n();
   const p = useMemo(() => bundleProgress(bundle), [bundle]);
   if (p.total === 0) return null;
   const pct = (n: number) => `${(n / p.total) * 100}%`;
   const approvedPct = Math.round((p.approved / p.total) * 100);
-  const summaryParts = [
-    `已审校 ${p.approved}`,
-    `机器翻译 ${p.machine}`,
-  ];
-  if (p.untranslated > 0) summaryParts.push(`未翻译 ${p.untranslated}`);
   return (
     <span
       className="inline-flex items-center gap-2"
-      title={summaryParts.join(" · ")}
+      title={t.chapter.meterSummary(p.approved, p.machine, p.untranslated)}
     >
       <span className="flex h-1.5 w-16 overflow-hidden rounded-full bg-[var(--bg-subtle)]">
         <span className="bg-[var(--add-line)]" style={{ width: pct(p.approved) }} />
         <span className="bg-[var(--st-machine)]" style={{ width: pct(p.machine) }} />
       </span>
-      <span>{approvedPct}% 已审校</span>
+      <span>{t.chapter.meterApproved(approvedPct)}</span>
     </span>
   );
 };
 
 export const ChapterPage: React.FC<ChapterPageProps> = ({
   snapshot,
+  manualVersion,
   chapter,
   bundle,
   loading,
@@ -109,6 +110,7 @@ export const ChapterPage: React.FC<ChapterPageProps> = ({
   dataVersion = "",
   vParam,
 }) => {
+  const { t } = useI18n();
   const articleRef = useRef<HTMLElement>(null);
   const [quickCard, setQuickCard] = useState<QuickCardTarget | null>(null);
 
@@ -148,14 +150,17 @@ export const ChapterPage: React.FC<ChapterPageProps> = ({
         code.dataset.rvSymbol = match.kind;
         code.title =
           match.kind === "csr"
-            ? `点击速查 ${match.fieldName ? `${match.csr.name}.${match.fieldName}` : match.csr.name} (${match.csr.address_hex})`
-            : `点击速查指令 ${match.inst.name} (${match.inst.length}-bit)`;
+            ? t.chapter.symbolCsrTooltip(
+                match.fieldName ? `${match.csr.name}.${match.fieldName}` : match.csr.name,
+                match.csr.address_hex,
+              )
+            : t.chapter.symbolInstTooltip(match.inst.name, match.inst.length);
       } else if (code.hasAttribute("data-rv-symbol")) {
         code.removeAttribute("data-rv-symbol");
         code.removeAttribute("title");
       }
     }
-  }, [symbolIndex, bundle, compare, lang, loading]);
+  }, [symbolIndex, bundle, compare, lang, loading, t]);
 
   const handleSymbolClickCapture = useCallback(
     (e: React.MouseEvent) => {
@@ -326,6 +331,15 @@ export const ChapterPage: React.FC<ChapterPageProps> = ({
             </span>
           )}
           {bundle && !compare && <ProgressMeter bundle={bundle} />}
+          {bundle && !compare && (
+            <a
+              href={formatHash({ page: "rules", vol: bundle.volume_id, ch: bundle.chapter_id, v: vParam })}
+              className="inline-flex items-center gap-1.5 text-[var(--accent-fg)] hover:underline"
+            >
+              <ClipboardCheck className="h-3.5 w-3.5" />
+              {t.chapter.chapterRulesLink}
+            </a>
+          )}
           {!compare && changedHere > 0 && onShowChanges && (
             <button
               type="button"
@@ -333,7 +347,7 @@ export const ChapterPage: React.FC<ChapterPageProps> = ({
               className="inline-flex cursor-pointer items-center gap-1.5 text-[var(--accent-fg)] hover:underline"
             >
               <History className="h-3.5 w-3.5" />
-              {changedHere} 处变更
+              {t.chapter.changedBlocks(changedHere)}
             </button>
           )}
         </div>
@@ -341,19 +355,19 @@ export const ChapterPage: React.FC<ChapterPageProps> = ({
 
       {/* ------------------------------------------------------------ body */}
       {loading ? (
-        <Spinner label="正在加载章节…" />
+        <Spinner label={t.chapter.loadingChapter} />
       ) : error ? (
         <div className="flex items-start gap-3 rounded-lg bg-[var(--del-bg)] px-4 py-3 text-sm text-[var(--fg-muted)]">
           <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-[var(--del-line)]" />
           <div>
             <div className="font-medium text-[var(--fg)]">
               {typeof navigator !== "undefined" && !navigator.onLine
-                ? "离线状态下未找到该章节缓存"
-                : "章节加载失败"}
+                ? t.chapter.offlineMissingTitle
+                : t.chapter.loadFailedTitle}
             </div>
             <div className="mt-1 text-xs">
               {typeof navigator !== "undefined" && !navigator.onLine
-                ? "联网浏览过的章节会自动离线可用，也可在右上角「阅读设置」中一键缓存当前整本手册。"
+                ? t.chapter.offlineMissingHint
                 : <span className="font-mono">{error}</span>}
             </div>
           </div>
@@ -379,7 +393,7 @@ export const ChapterPage: React.FC<ChapterPageProps> = ({
           {prevChapter ? (
             <a
               href={chapterHref(prevChapter.id)}
-              aria-label="上一章"
+              aria-label={t.common.previousChapter}
               className="group flex items-center gap-3 rounded-xl border border-[var(--line)] px-4 py-3.5 transition-colors hover:border-[var(--line-strong)] hover:bg-[var(--bg-subtle)] active:bg-[var(--bg-subtle)]"
             >
               <ArrowLeft className="h-4 w-4 shrink-0 text-[var(--fg-faint)] transition-transform group-hover:-translate-x-0.5 group-hover:text-[var(--accent-fg)]" />
@@ -402,7 +416,7 @@ export const ChapterPage: React.FC<ChapterPageProps> = ({
           {nextChapter && (
             <a
               href={chapterHref(nextChapter.id)}
-              aria-label="下一章"
+              aria-label={t.common.nextChapter}
               className="group flex items-center justify-end gap-3 rounded-xl border border-[var(--line)] px-4 py-3.5 text-right transition-colors hover:border-[var(--line-strong)] hover:bg-[var(--bg-subtle)] active:bg-[var(--bg-subtle)]"
             >
               <span className="min-w-0 truncate text-[14.5px] font-medium text-[var(--fg)] group-hover:text-[var(--accent-fg)] sm:text-[15px]">
@@ -424,8 +438,10 @@ export const ChapterPage: React.FC<ChapterPageProps> = ({
       )}
       <QuickCard
         target={quickCard}
+        manualVersion={manualVersion}
         demoMode={demoMode}
         dataVersion={dataVersion}
+        lang={settings.lang}
         vParam={vParam}
         onClose={() => setQuickCard(null)}
       />

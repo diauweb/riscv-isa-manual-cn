@@ -1,16 +1,14 @@
 import React, { useState } from "react";
 import {
   ArrowRight,
-  Binary,
   ChevronDown,
   ClipboardCheck,
   GitCommitHorizontal,
-  Layers,
-  SlidersHorizontal,
   Tag,
-  Wrench,
+  LibraryBig,
 } from "lucide-react";
 import type { SiteIndex, SiteSnapshot, SiteVolume, VolumeId } from "../types";
+import { useI18n } from "../lib/i18n";
 import type { ReadingLang } from "../lib/settings";
 import {
   cleanVolumeTitle,
@@ -22,40 +20,8 @@ import {
   snapshotRef,
   VOLUME_NUMERAL,
 } from "../lib/snapshots";
-import { formatHash, type ToolTab } from "../lib/route";
+import { formatHash } from "../lib/route";
 import { cx } from "./ui";
-
-const HOME_TOOLS: Array<{
-  id: ToolTab;
-  title: string;
-  desc: string;
-  icon: React.ComponentType<{ className?: string }>;
-}> = [
-  {
-    id: "inst",
-    title: "指令编解码器",
-    desc: "机器码 ↔ 汇编解析、位域标尺与立即数拆解",
-    icon: Binary,
-  },
-  {
-    id: "csr",
-    title: "CSR & Debug 计算器",
-    desc: "RV32/RV64 寄存器位域编辑、C/汇编片段与异常码",
-    icon: SlidersHorizontal,
-  },
-  {
-    id: "isa",
-    title: "-march & Profile 矩阵",
-    desc: "扩展依赖校验、宏展开与 RVA/RVB Profile 对比",
-    icon: Layers,
-  },
-  {
-    id: "normative",
-    title: "规范条款与参数核查",
-    desc: "中英双语规范条款、实现参数清单与可导出核查表",
-    icon: ClipboardCheck,
-  },
-];
 
 interface HomePageProps {
   index: SiteIndex;
@@ -74,6 +40,7 @@ export const HomePage: React.FC<HomePageProps> = ({
   vParam,
   lang,
 }) => {
+  const { t } = useI18n();
   const [expandedVols, setExpandedVols] = useState<Record<string, boolean>>({});
   const volumes = rawVolumes.filter((v) => v.chapters.length > 0);
   const firstVol = volumes[0];
@@ -101,13 +68,13 @@ export const HomePage: React.FC<HomePageProps> = ({
               <span className="font-mono">{shortSha(snapshot.sha)}</span>
             </>
           )}
-          <span className="shrink-0 text-[var(--fg-faint)]">· {formatDate(snapshot.date)}</span>
+          <span className="shrink-0 text-[var(--fg-faint)]">· {formatDate(snapshot.date)} · {t.home.approvedBadge(approvedPct)}</span>
         </div>
         <h1 className="text-[1.95rem] leading-tight font-bold tracking-tight sm:text-[2.75rem]">
-          RISC-V 指令集手册
+          {t.home.title}
         </h1>
         <p className="mt-2 text-[15px] text-[var(--fg-muted)] sm:mt-2.5 sm:text-[16.5px]">
-          同步{" "}
+          {t.home.subtitleBefore}
           <a
             className="text-[var(--accent-fg)] hover:underline"
             href={index.upstream_repo_url}
@@ -115,8 +82,8 @@ export const HomePage: React.FC<HomePageProps> = ({
             rel="noreferrer"
           >
             riscv/riscv-isa-manual
-          </a>{" "}
-          的中英双语社区译本
+          </a>
+          {t.home.subtitleAfter}
         </p>
         <div className="mt-6 flex flex-wrap items-center gap-3 sm:mt-7">
           {firstVol && startChapter && (
@@ -124,54 +91,22 @@ export const HomePage: React.FC<HomePageProps> = ({
               href={chapterHref(firstVol.id, startChapter.id)}
               className="inline-flex min-h-10 items-center gap-2 rounded-lg bg-[var(--accent)] px-4 py-2.5 text-[14px] font-medium text-white transition-opacity hover:opacity-90 dark:text-[#141519]"
             >
-              开始阅读 <ArrowRight className="h-4 w-4" />
+              {t.home.startReading} <ArrowRight className="h-4 w-4" />
             </a>
           )}
           <a
-            href={formatHash({ page: "tools", tool: "inst", v: vParam })}
+            href={formatHash({ page: "reference", v: vParam })}
             className="inline-flex min-h-10 items-center gap-2 rounded-lg border border-[var(--line)] bg-[var(--bg-elevated)] px-3.5 py-2.5 text-[14px] font-medium text-[var(--fg)] transition-colors hover:border-[var(--line-strong)] hover:bg-[var(--bg-subtle)]"
           >
-            <Wrench className="h-4 w-4 text-[var(--fg-muted)]" />
-            交互工具箱
+            <LibraryBig className="h-4 w-4 text-[var(--fg-muted)]" />
+            {t.home.referenceCta}
           </a>
-          <span className="text-[13px] text-[var(--fg-faint)]">{approvedPct}% 已审校</span>
-        </div>
-      </section>
-
-      {/* -------------------------------------------------------- tools */}
-      <section className="mb-8 sm:mb-10">
-        <div className="mb-3 flex items-baseline justify-between gap-2">
-          <h2 className="text-[14px] font-semibold tracking-tight text-[var(--fg-muted)]">
-            交互工具箱
-          </h2>
           <a
-            href={formatHash({ page: "tools", tool: "inst", v: vParam })}
-            className="inline-flex items-center gap-1 text-[12.5px] text-[var(--accent-fg)] hover:underline"
+            href={formatHash({ page: "rules", v: vParam })}
+            className="inline-flex items-center gap-1.5 text-[13px] text-[var(--fg-muted)] hover:text-[var(--accent-fg)]"
           >
-            全部工具 <ArrowRight className="h-3.5 w-3.5" />
+            <ClipboardCheck className="h-4 w-4" /> {t.home.rulesCta}
           </a>
-        </div>
-        <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
-          {HOME_TOOLS.map((t) => {
-            const Icon = t.icon;
-            return (
-              <a
-                key={t.id}
-                href={formatHash({ page: "tools", tool: t.id, v: vParam })}
-                className="group flex flex-col gap-1.5 rounded-xl border border-[var(--line)] bg-[var(--bg-elevated)] p-3.5 transition-colors hover:border-[var(--line-strong)] hover:bg-[var(--bg-subtle)]/55 active:bg-[var(--bg-subtle)]"
-              >
-                <div className="flex items-center gap-2">
-                  <span className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-[var(--accent-soft)] text-[var(--accent-fg)]">
-                    <Icon className="h-3.5 w-3.5" />
-                  </span>
-                  <span className="text-[13.5px] font-semibold text-[var(--fg)] group-hover:text-[var(--accent-fg)]">
-                    {t.title}
-                  </span>
-                </div>
-                <p className="text-[12px] leading-relaxed text-[var(--fg-muted)]">{t.desc}</p>
-              </a>
-            );
-          })}
         </div>
       </section>
 
@@ -196,7 +131,7 @@ export const HomePage: React.FC<HomePageProps> = ({
                   <span>{cleanVolumeTitle(vol, lang)}</span>
                 </h2>
                 <span className="shrink-0 font-mono text-[12px] text-[var(--fg-faint)]">
-                  {lang === "en" ? `${chapters.length}` : `${chapters.length} 章`}
+                  {t.home.chaptersCount(chapters.length)}
                 </span>
               </div>
               <ol className="mt-3 sm:mt-3.5 sm:columns-2 sm:gap-x-8">
@@ -227,7 +162,7 @@ export const HomePage: React.FC<HomePageProps> = ({
                   onClick={() => setExpandedVols((prev) => ({ ...prev, [vol.id]: true }))}
                   className="mt-2 flex w-full cursor-pointer items-center justify-center gap-1 rounded-lg border border-[var(--line)] py-2 text-[13px] text-[var(--fg-muted)] transition-colors hover:bg-[var(--bg-subtle)] active:bg-[var(--bg-subtle)] sm:hidden"
                 >
-                  <span>展开全部 {chapters.length} 章</span>
+                  <span>{t.home.expandAllChapters(chapters.length)}</span>
                   <ChevronDown className="h-3.5 w-3.5" />
                 </button>
               )}
@@ -238,7 +173,7 @@ export const HomePage: React.FC<HomePageProps> = ({
 
       {/* ------------------------------------------------ recent changes */}
       <section className="mt-12 sm:mt-16">
-        <h2 className="text-[17px] font-semibold">上游更新</h2>
+        <h2 className="text-[17px] font-semibold">{t.home.upstreamUpdates}</h2>
         <ol className="mt-3.5 divide-y divide-[var(--line)] border-y border-[var(--line)] sm:mt-4">
           {recent.map((s) => {
             const parent = s.parent_sha
@@ -249,7 +184,7 @@ export const HomePage: React.FC<HomePageProps> = ({
               .filter((t): t is NonNullable<typeof t> => Boolean(t));
             const touched = allValidTouched.slice(0, 4);
             const diffStats = s.is_baseline ? (
-              <span className="text-[var(--fg-faint)]">初始基线</span>
+              <span className="text-[var(--fg-faint)]">{t.home.baselineLabel}</span>
             ) : (
               <>
                 <span className="text-[var(--add-line)]">+{s.diff.added}</span>{" "}
@@ -269,29 +204,29 @@ export const HomePage: React.FC<HomePageProps> = ({
                 <div className="min-w-0 flex-1">
                   <p className="text-[14px] leading-snug text-[var(--fg)]">{s.title}</p>
                   <div className="mt-1.5 flex flex-wrap gap-1.5">
-                    {touched.map((t) => {
+                    {touched.map((tc) => {
                       const ch =
-                        findChapter(rawVolumes, t.volume, t.chapter) ??
-                        findChapter(index.default_volumes, t.volume, t.chapter);
+                        findChapter(rawVolumes, tc.volume, tc.chapter) ??
+                        findChapter(index.default_volumes, tc.volume, tc.chapter);
                       return (
                         <a
-                          key={`${t.volume}/${t.chapter}`}
+                          key={`${tc.volume}/${tc.chapter}`}
                           href={formatHash({
                             page: "chapter",
-                            volume: t.volume,
-                            chapter: t.chapter,
+                            volume: tc.volume,
+                            chapter: tc.chapter,
                             v: snapshotRef(s),
                             cmp: parent ? snapshotRef(parent) : undefined,
                           })}
                           className="max-w-full truncate rounded-md bg-[var(--bg-subtle)] px-2 py-1 text-[12px] text-[var(--fg-muted)] transition-colors hover:text-[var(--accent-fg)] active:bg-[var(--line)] sm:max-w-[18rem] sm:py-0.5"
                         >
-                          {ch ? formatTocChapterTitle(ch, lang).title : t.chapter}
+                          {ch ? formatTocChapterTitle(ch, lang).title : tc.chapter}
                         </a>
                       );
                     })}
                     {allValidTouched.length > touched.length && (
                       <span className="px-1 py-0.5 text-[12px] text-[var(--fg-faint)]">
-                        等 {allValidTouched.length} 章
+                        {t.home.moreTouchedChapters(allValidTouched.length)}
                       </span>
                     )}
                   </div>
@@ -306,10 +241,10 @@ export const HomePage: React.FC<HomePageProps> = ({
       </section>
 
       <footer className="mt-16 flex flex-wrap items-center gap-x-4 gap-y-1 text-[12.5px] leading-relaxed text-[var(--fg-faint)]">
-        <span>原文版权归 RISC-V International 所有，译文仅供参考，请以英文原文为准。</span>
+        <span>{t.home.copyrightNotice}</span>
         {index.data_repo_url && (
           <a href={index.data_repo_url} target="_blank" rel="noreferrer" className="text-[var(--accent-fg)] hover:underline">
-            参与改进 →
+            {t.home.contributeLink}
           </a>
         )}
       </footer>
