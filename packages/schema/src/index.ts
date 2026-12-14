@@ -225,6 +225,60 @@ export type ChapterNode = z.infer<typeof ChapterNodeSchema>;
 export const VolumeIdSchema = z.enum(["unpriv", "priv", "profiles", "debug"]);
 export type VolumeId = z.infer<typeof VolumeIdSchema>;
 
+export interface VolumeMeta {
+  readonly id: VolumeId;
+  readonly numeral: string;
+  readonly title_en: string;
+  readonly title_zh: string;
+  readonly short_en: string;
+  readonly short_zh: string;
+  readonly full_title_en: string;
+  readonly full_title_zh: string;
+}
+
+export const VOLUME_META: Readonly<Record<VolumeId, VolumeMeta>> = {
+  unpriv: {
+    id: "unpriv",
+    numeral: "I",
+    title_en: "Unprivileged Architecture",
+    title_zh: "非特权架构",
+    short_en: "Unprivileged",
+    short_zh: "非特权",
+    full_title_en: "The RISC-V Instruction Set Manual, Volume I: Unprivileged Architecture",
+    full_title_zh: "RISC-V 指令集手册，第一卷：非特权架构",
+  },
+  priv: {
+    id: "priv",
+    numeral: "II",
+    title_en: "Privileged Architecture",
+    title_zh: "特权架构",
+    short_en: "Privileged",
+    short_zh: "特权",
+    full_title_en: "The RISC-V Instruction Set Manual, Volume II: Privileged Architecture",
+    full_title_zh: "RISC-V 指令集手册，第二卷：特权架构",
+  },
+  profiles: {
+    id: "profiles",
+    numeral: "III",
+    title_en: "Profiles",
+    title_zh: "配置集",
+    short_en: "Profiles",
+    short_zh: "配置集",
+    full_title_en: "The RISC-V Instruction Set Manual, Volume III: Profiles",
+    full_title_zh: "RISC-V 指令集手册，第三卷：配置集",
+  },
+  debug: {
+    id: "debug",
+    numeral: "IV",
+    title_en: "Debug and Trace",
+    title_zh: "调试与跟踪",
+    short_en: "Debug and Trace",
+    short_zh: "调试与跟踪",
+    full_title_en: "The RISC-V Instruction Set Manual, Volume IV: Debug and Trace",
+    full_title_zh: "RISC-V 指令集手册，第四卷：调试与跟踪",
+  },
+};
+
 export const VolumeNodeSchema = z
   .object({
     id: VolumeIdSchema,
@@ -464,6 +518,7 @@ export const AnchorTargetSchema = z.object({
   chapter_id: z.string(),
   section_id: z.string().optional(),
   anchor_id: z.string(),
+  snapshot_ref: z.string().min(1).optional(),
 });
 export type AnchorTarget = z.infer<typeof AnchorTargetSchema>;
 
@@ -561,7 +616,7 @@ export type ToolsRequirementExpr =
   | { kind: "anyOf"; items: ToolsRequirementExpr[] }
   | { kind: "oneOf"; items: ToolsRequirementExpr[] }
   | { kind: "not"; item: ToolsRequirementExpr }
-  | { kind: "idl"; expr: string; reason?: string };
+  | { kind: "idl"; expr: string; reason?: string; reason_zh?: string };
 
 export const ToolsRequirementExprSchema: z.ZodType<ToolsRequirementExpr> = z.lazy(() =>
   z.discriminatedUnion("kind", [
@@ -607,6 +662,7 @@ export const ToolsRequirementExprSchema: z.ZodType<ToolsRequirementExpr> = z.laz
         kind: z.literal("idl"),
         expr: z.string().min(1),
         reason: z.string().optional(),
+        reason_zh: z.string().optional(),
       })
       .strict(),
   ]),
@@ -625,6 +681,7 @@ export const ToolsCatalogInstSchema = z
     id: z.string().min(1),
     name: z.string().min(1),
     long_name: z.string(),
+    long_name_zh: z.string().optional(),
     exts: z.array(z.string().min(1)),
     defined_by: ToolsRequirementExprSchema.optional(),
     /** Present when encoding or instruction definition is restricted to RV32 or RV64. */
@@ -663,6 +720,10 @@ export const ToolsInstDetailSchema = z
     name: z.string().min(1),
     variables: z.array(ToolsInstVariableSchema),
     description: z.string(),
+    description_zh: z.string().optional(),
+    /** AsciiDoc compiled at site build time. The source remains available for export. */
+    description_html: z.string().optional(),
+    description_zh_html: z.string().optional(),
     /** Optional UDB IDL pseudocode (`operation()`). */
     operation: z.string().optional(),
   })
@@ -699,6 +760,7 @@ export const ToolsCatalogCsrSchema = z
     id: z.string().min(1),
     name: z.string().min(1),
     long_name: z.string(),
+    long_name_zh: z.string().optional(),
     address: z.number().int().nonnegative(),
     address_hex: z.string().regex(/^0x[0-9a-f]+$/),
     kind: ToolsCsrKindSchema,
@@ -718,6 +780,7 @@ export const ToolsCsrFieldValueSchema = z
     value: z.string().min(1),
     name: z.string().optional(),
     description: z.string().optional(),
+    description_zh: z.string().optional(),
   })
   .strict();
 export type ToolsCsrFieldValue = z.infer<typeof ToolsCsrFieldValueSchema>;
@@ -726,6 +789,7 @@ export const ToolsCsrFieldSchema = z
   .object({
     name: z.string().min(1),
     long_name: z.string().optional(),
+    long_name_zh: z.string().optional(),
     /** Bit location on RV32 (e.g. `"31"`, `"12-11"`, `"31-0"`). Omitted if field is RV64-only. */
     location_rv32: z.string().min(1).optional(),
     /** Bit location on RV64 (e.g. `"63-60"`, `"12-11"`, `"63-0"`). Omitted if field is RV32-only. */
@@ -734,6 +798,9 @@ export const ToolsCsrFieldSchema = z
     type: z.string().min(1),
     reset_value: z.string().optional(),
     description: z.string().optional(),
+    description_zh: z.string().optional(),
+    description_html: z.string().optional(),
+    description_zh_html: z.string().optional(),
     values: z.array(ToolsCsrFieldValueSchema).optional(),
     reserved: z.boolean().optional(),
   })
@@ -745,6 +812,9 @@ export const ToolsCsrDetailSchema = z
     id: z.string().min(1),
     name: z.string().min(1),
     description: z.string(),
+    description_zh: z.string().optional(),
+    description_html: z.string().optional(),
+    description_zh_html: z.string().optional(),
     fields: z.array(ToolsCsrFieldSchema),
   })
   .strict();
@@ -777,8 +847,12 @@ export const ToolsCatalogExtSchema = z
   .object({
     name: z.string().min(1),
     long_name: z.string(),
+    long_name_zh: z.string().optional(),
     type: ToolsExtTypeSchema,
     description: z.string(),
+    description_zh: z.string().optional(),
+    description_html: z.string().optional(),
+    description_zh_html: z.string().optional(),
     state: z.string(),
     version: z.string(),
     ratification_date: z.string().optional(),
@@ -808,6 +882,9 @@ export const ToolsProfileExtEntrySchema = z
     presence: ToolsProfileExtPresenceSchema,
     version: z.string().optional(),
     note: z.string().optional(),
+    note_zh: z.string().optional(),
+    note_html: z.string().optional(),
+    note_zh_html: z.string().optional(),
   })
   .strict();
 export type ToolsProfileExtEntry = z.infer<typeof ToolsProfileExtEntrySchema>;
@@ -816,6 +893,7 @@ export const ToolsCatalogProfileSchema = z
   .object({
     name: z.string().min(1),
     long_name: z.string(),
+    long_name_zh: z.string().optional(),
     marketing_name: z.string().optional(),
     release: z.string().min(1),
     base: ToolsXlenSchema,
@@ -911,7 +989,11 @@ export const ToolsParamSchema = z
   .object({
     name: z.string().min(1),
     long_name: z.string(),
+    long_name_zh: z.string().optional(),
     description: z.string(),
+    description_zh: z.string().optional(),
+    description_html: z.string().optional(),
+    description_zh_html: z.string().optional(),
     exts: z.array(z.string().min(1)),
     defined_by: ToolsRequirementExprSchema.optional(),
     schema_type: z.string().min(1),

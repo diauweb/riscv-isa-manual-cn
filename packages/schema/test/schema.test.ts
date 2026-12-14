@@ -12,6 +12,7 @@ import {
   TranslationStatusSchema,
   UnitTomlSchema,
   UpstreamChangeKindSchema,
+  VOLUME_META,
   VolumeIdSchema,
   blockEntryUnitId,
   compactBlockEntry,
@@ -83,6 +84,19 @@ describe("Enum schemas", () => {
       expect(VolumeIdSchema.parse(id)).toBe(id);
     }
     expect(() => VolumeIdSchema.parse("other")).toThrow();
+
+    for (const id of VolumeIdSchema.options) {
+      const meta = VOLUME_META[id];
+      expect(meta).toBeDefined();
+      expect(meta.id).toBe(id);
+      expect(meta.numeral.length).toBeGreaterThan(0);
+      expect(meta.title_en.length).toBeGreaterThan(0);
+      expect(meta.title_zh.length).toBeGreaterThan(0);
+      expect(meta.short_en.length).toBeGreaterThan(0);
+      expect(meta.short_zh.length).toBeGreaterThan(0);
+      expect(meta.full_title_en.length).toBeGreaterThan(0);
+      expect(meta.full_title_zh.length).toBeGreaterThan(0);
+    }
   });
 });
 
