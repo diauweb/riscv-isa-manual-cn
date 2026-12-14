@@ -1,12 +1,12 @@
 // Side-effect-free so the test preload can import it before config.ts snapshots INITIAL_ENV.
 
 /**
- * Every non-secret environment key the config loader understands (plus CI markers).
- * Hermetic contexts (unit tests, the `check` e2e rehearsal) clear these.
+ * Configuration keys cleared by hermetic tests and the `check` E2E rehearsal.
  */
 export const DEFAULT_AI_MAX_INPUT_TOKENS = 272_000;
-export const DEFAULT_AI_MAX_OUTPUT_TOKENS = 728_000;
+export const DEFAULT_AI_MAX_OUTPUT_TOKENS = 12_000;
 export const DEFAULT_AI_CONCURRENCY = 1;
+export const DEFAULT_AI_REVIEW_MAX_INPUT_TOKENS = 32_000;
 export const REASONING_EFFORT_VALUES = [
   "none",
   "minimal",
@@ -48,6 +48,11 @@ export const CONFIG_ENV_KEYS = [
   "AI_CONCURRENCY",
   "AI_MAX_INPUT_TOKENS",
   "AI_MAX_OUTPUT_TOKENS",
+  "AI_REVIEW_MODEL",
+  "AI_REVIEW_PROVIDER",
+  "AI_REVIEW_BASE_URL",
+  "AI_REVIEW_API_KEY",
+  "AI_REVIEW_MAX_INPUT_TOKENS",
   "LANGSMITH_TRACING",
   "LANGSMITH_ENDPOINT",
   "LANGSMITH_PROJECT",

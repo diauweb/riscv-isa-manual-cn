@@ -11,6 +11,7 @@ import {
   type ReasoningEffort,
 } from "./env-keys.ts";
 import { defaultJobs } from "./parallel/index.ts";
+import type { ReviewModelOptions } from "./translate/review.ts";
 
 export const reasoningEffortSchema = z.enum(REASONING_EFFORT_VALUES);
 export const positiveNumberSchema = z.number().finite().positive();
@@ -119,6 +120,7 @@ export interface AppConfig {
   aiConcurrency: number;
   aiMaxInputTokens: number;
   aiMaxOutputTokens: number;
+  aiReview?: ReviewModelOptions;
   baselineDate: string | undefined;
   syncMaxMinutes: number | undefined;
   syncMaxBatches: number | undefined;
@@ -138,6 +140,7 @@ export const API_KEY_ENV_NAMES = [
   "GOOGLE_GENERATIVE_AI_API_KEY",
   "OPENAI_API_KEY",
   "ANTHROPIC_API_KEY",
+  "AI_REVIEW_API_KEY",
   "LANGSMITH_API_KEY",
 ] as const;
 
@@ -501,6 +504,20 @@ export function resolveAppConfig(
     parseOptionalPositiveInt(env.AI_MAX_OUTPUT_TOKENS, "AI_MAX_OUTPUT_TOKENS") ??
     DEFAULT_AI_MAX_OUTPUT_TOKENS;
 
+  const reviewModel = nonEmpty(env.AI_REVIEW_MODEL);
+  const aiReview = reviewModel
+    ? {
+        model: reviewModel,
+        provider: nonEmpty(env.AI_REVIEW_PROVIDER),
+        baseUrl: nonEmpty(env.AI_REVIEW_BASE_URL),
+        apiKey: nonEmpty(env.AI_REVIEW_API_KEY),
+        maxInputTokens: parseOptionalPositiveInt(
+          env.AI_REVIEW_MAX_INPUT_TOKENS,
+          "AI_REVIEW_MAX_INPUT_TOKENS",
+        ),
+      }
+    : undefined;
+
   const baselineDate = nonEmpty(cliOverrides.baselineDate) ?? nonEmpty(env.BASELINE_DATE);
 
   const syncMaxMinutes =
@@ -565,6 +582,7 @@ export function resolveAppConfig(
     aiConcurrency,
     aiMaxInputTokens,
     aiMaxOutputTokens,
+    aiReview,
     baselineDate,
     syncMaxMinutes,
     syncMaxBatches,
@@ -604,6 +622,10 @@ const DISPLAY_ORIGIN_KEYS = [
   "AI_CONCURRENCY",
   "AI_MAX_INPUT_TOKENS",
   "AI_MAX_OUTPUT_TOKENS",
+  "AI_REVIEW_MODEL",
+  "AI_REVIEW_PROVIDER",
+  "AI_REVIEW_BASE_URL",
+  "AI_REVIEW_MAX_INPUT_TOKENS",
   "BASELINE_DATE",
   "SYNC_MAX_MINUTES",
   "SYNC_MAX_BATCHES",
@@ -668,6 +690,13 @@ export function formatConfigForDisplay(
     aiConcurrency: config.aiConcurrency,
     aiMaxInputTokens: config.aiMaxInputTokens,
     aiMaxOutputTokens: config.aiMaxOutputTokens,
+    aiReview: config.aiReview
+      ? {
+          model: config.aiReview.model,
+          provider: config.aiReview.provider ?? config.aiProvider,
+          maxInputTokens: config.aiReview.maxInputTokens ?? "(default)",
+        }
+      : "(disabled)",
     baselineDate: config.baselineDate ?? "(manifest default)",
     syncMaxMinutes: config.syncMaxMinutes ?? null,
     syncMaxBatches: config.syncMaxBatches ?? null,

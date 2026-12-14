@@ -24,6 +24,7 @@ export interface TranslateWorkerState {
   totalPasses?: number;
   startedAt?: number;
   progress: LlmProgressSnapshot | null;
+  reviewing?: boolean;
 }
 
 export interface TranslateProgressOptions extends ProgressOptions {
@@ -172,7 +173,9 @@ export function formatWorkerProgressLine(
   );
 
   let statusOrSpeed: string;
-  if (!slot.progress) {
+  if (slot.reviewing) {
+    statusOrSpeed = "reviewing";
+  } else if (!slot.progress) {
     statusOrSpeed = "starting";
   } else if (slot.progress.phase === "uploading") {
     statusOrSpeed = "uploading";

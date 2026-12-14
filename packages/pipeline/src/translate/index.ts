@@ -11,6 +11,7 @@ import {
   LoadAPIKeyError,
   NoObjectGeneratedError,
   RetryError,
+  generateText,
   streamText,
   type LanguageModel,
   type LanguageModelUsage,
@@ -32,6 +33,13 @@ import {
   stripOuterBookTitleQuotes,
 } from "../parser/index.ts";
 import { LangSmithBatchTrace, resolveLangSmithConfig } from "./langsmith.ts";
+import {
+  reviewTranslationPass,
+  type RepairTranslations,
+  type ReviewModelOptions,
+  type ReviewOutcome,
+  type TranslationRuleFiles,
+} from "./review.ts";
 
 export { REASONING_EFFORT_VALUES, type ReasoningEffort } from "../env-keys.ts";
 export const DEFAULT_MAX_INPUT_TOKENS = DEFAULT_AI_MAX_INPUT_TOKENS;
@@ -69,6 +77,7 @@ export interface LlmCallProgressEvent {
   tokPerSec?: number;
   /** Measured generation duration in ms (used for multi-batch summary rate). */
   genMs?: number;
+  cachedInputTokens?: number;
   /** 0-based pass index within the chapter batch. */
   passIndex: number;
   /** Total passes planned for the chapter batch. */
@@ -88,12 +97,17 @@ export interface TranslateChapterBatchOptions {
   model?: string;
   baseUrl?: string;
   reasoningEffort?: ReasoningEffort | string;
+  review?: ReviewModelOptions;
   abortSignal?: AbortSignal;
+  deadlineAt?: number;
   /** Soft input token cap used only as guidance for context windowing / pass splitting (never enforced in the AI API). */
   maxInputTokens?: number;
   /** Soft output token cap used only as guidance for multi-pass target splitting (never sent as `maxTokens` to the AI API). */
   maxOutputTokens?: number;
   onLlmProgress?: (event: LlmCallProgressEvent) => void;
+  onReviewStart?: () => void;
+  onReviewedUnit?: (unitId: string, zh: string) => void;
+  onReviewOutcome?: (outcome: ReviewOutcome) => void;
   onPassComplete?: (
     passResults: ReadonlyMap<string, { zh: string; status: TranslationStatus }>,
     info: { passIndex: number; totalPasses: number },
@@ -137,6 +151,7 @@ export interface GenerateTranslationCallResult {
     promptTokens: number;
     completionTokens: number;
     totalTokens: number;
+    cachedInputTokens?: number;
   };
   response?: {
     id?: string;
@@ -310,7 +325,7 @@ function normalizeUsage(
   const totalTokens = Number.isFinite(raw.totalTokens)
     ? raw.totalTokens
     : promptTokens + completionTokens;
-  return { promptTokens, completionTokens, totalTokens };
+  return { promptTokens, completionTokens, totalTokens, cachedInputTokens: raw.cachedInputTokens };
 }
 
 function fromAiSdkUsage(
@@ -321,6 +336,7 @@ function fromAiSdkUsage(
     promptTokens: usage.inputTokens ?? Number.NaN,
     completionTokens: usage.outputTokens ?? Number.NaN,
     totalTokens: usage.totalTokens ?? Number.NaN,
+    cachedInputTokens: usage.inputTokenDetails?.cacheReadTokens,
   });
 }
 
@@ -490,6 +506,94 @@ function countTokens(tokens: string[]): Map<string, number> {
   return counts;
 }
 
+interface InlineCodeSpanMatch {
+  start: number;
+  end: number;
+  inner: string;
+}
+
+const TRAILING_DUP_BACKTICK_FOLLOWERS = /[\s.,;:!?)\]}，。；：！？）》】」]/;
+
+/**
+ * Finds AsciiDoc constrained (`...`) and unconstrained (``...``) inline code spans
+ * on a single cleaned line, ignoring stray/unmatched backticks from upstream typos.
+ */
+function findInlineCodeSpansOnLine(cleanedLine: string): InlineCodeSpanMatch[] {
+  const spans: InlineCodeSpanMatch[] = [];
+  let i = 0;
+
+  while (i < cleanedLine.length) {
+    if (cleanedLine[i] !== "`") {
+      i++;
+      continue;
+    }
+
+    let runEnd = i;
+    while (runEnd < cleanedLine.length && cleanedLine[runEnd] === "`") {
+      runEnd++;
+    }
+    const runLen = runEnd - i;
+
+    if (runLen >= 2) {
+      const closeIdx = cleanedLine.indexOf("`".repeat(runLen), runEnd);
+      if (closeIdx > runEnd) {
+        const inner = cleanedLine.slice(runEnd, closeIdx);
+        if (inner.length > 0 && !inner.includes("`")) {
+          spans.push({ start: i, end: closeIdx + runLen, inner });
+          i = closeIdx + runLen;
+          continue;
+        }
+      }
+      i = runEnd;
+      continue;
+    }
+
+    // Constrained single-backtick opener cannot be followed by whitespace or EOL.
+    const next = i + 1 < cleanedLine.length ? cleanedLine[i + 1] : "";
+    if (!next || /\s/.test(next)) {
+      i = runEnd;
+      continue;
+    }
+
+    const closeIdx = cleanedLine.indexOf("`", runEnd);
+    if (closeIdx <= runEnd || /\s/.test(cleanedLine[closeIdx - 1])) {
+      // Closer preceded by whitespace is an opener for a later span, not a closer.
+      i = runEnd;
+      continue;
+    }
+
+    let closeRunEnd = closeIdx;
+    while (closeRunEnd < cleanedLine.length && cleanedLine[closeRunEnd] === "`") {
+      closeRunEnd++;
+    }
+    const follower = closeRunEnd < cleanedLine.length ? cleanedLine[closeRunEnd] : "";
+    const spanEnd =
+      closeRunEnd - closeIdx >= 2 &&
+      (closeRunEnd === cleanedLine.length || TRAILING_DUP_BACKTICK_FOLLOWERS.test(follower))
+        ? closeRunEnd
+        : closeIdx + 1;
+
+    spans.push({ start: i, end: spanEnd, inner: cleanedLine.slice(runEnd, closeIdx) });
+    i = spanEnd;
+  }
+
+  return spans;
+}
+
+function replaceInlineCodeSpansOnLine(cleanedLine: string, replacement: string): string {
+  const spans = findInlineCodeSpansOnLine(cleanedLine);
+  if (spans.length === 0) return cleanedLine;
+
+  let out = "";
+  let cursor = 0;
+  for (const span of spans) {
+    out += cleanedLine.slice(cursor, span.start) + replacement;
+    cursor = span.end;
+  }
+  out += cleanedLine.slice(cursor);
+  return out;
+}
+
 function extractInlineCodeSpans(text: string): string[] {
   // Strip AsciiDoc curved quotation marks ("`...`" and '`...`', which may wrap across lines)
   // before scanning non-fenced chunks for inline monospace (`...` / ``...``).
@@ -504,9 +608,8 @@ function extractInlineCodeSpans(text: string): string[] {
       // Ignore legacy LaTeX double-backtick quotes (``word'') before matching ``code`` or `code`,
       // and normalize both constrained (`...`) and unconstrained (``...``) spans to `...`.
       const line = rawLine.replace(/``[^`\n]+?''/g, " ");
-      for (const match of line.matchAll(/`{2,}([^`\n]+?)`{2,}|`([^`\n]+)`/g)) {
-        const inner = match[1] ?? match[2];
-        spans.push(`\`${inner}\``);
+      for (const span of findInlineCodeSpansOnLine(line)) {
+        spans.push(`\`${span.inner}\``);
       }
     }
   }
@@ -524,6 +627,158 @@ function extractXrefTargets(text: string): string[] {
 
 function extractMathExpressions(text: string): string[] {
   return [...text.matchAll(/(?:stem|latexmath):\[(?:[^\]\\]|\\.)*\]/g)].map((m) => m[0]);
+}
+
+function extractTemplateDirectives(text: string): string[] {
+  return [...text.matchAll(/\{%-?[\s\S]*?-?%\}|\{\{[\s\S]*?\}\}/g)].map((m) => {
+    const raw = m[0];
+    if (raw.startsWith("{%")) {
+      const inner = raw.slice(2, -2).replace(/^-|-$/g, "").replace(/\s+/g, " ").trim();
+      return `{% ${inner} %}`;
+    }
+    const inner = raw.slice(2, -2).replace(/\s+/g, " ").trim();
+    return `{{ ${inner} }}`;
+  });
+}
+
+const CJK_IDEOGRAPH_RE = /[\u3400-\u9fff\uf900-\ufaff]/;
+
+/**
+ * Strips verbatim code/listing/literal/passthrough fences, AsciiDoc curved-quote backticks,
+ * inline passthroughs, stem/latexmath formulas, and inline backtick code spans.
+ * Preserves bare URLs (`https://...`) so punctuation-spacing checks can see URL schemes.
+ */
+function stripVerbatimAndInlineCode(adoc: string): string {
+  const withoutCurvedQuotes = adoc
+    .replace(/\r\n?/g, "\n")
+    .replace(/"`[^`]*`"|'`[^`]*`'/g, " ");
+  return splitVerbatimFences(withoutCurvedQuotes)
+    .filter((chunk) => !chunk.fenced)
+    .map((chunk) =>
+      chunk.text
+        .replace(/\+\+\+[\s\S]*?\+\+\+|pass:\w*\[[^\]]*\]/g, "<PASS>")
+        .replace(/(?:stem|latexmath):\[(?:[^\]\\]|\\.)*\]/g, "<MATH>")
+        .replace(/``[^`\n]+?''/g, " ")
+        .split("\n")
+        .map((line) => replaceInlineCodeSpansOnLine(line, "<CODE>"))
+        .join("\n"),
+    )
+    .join("\n");
+}
+
+function maskUrlBracketLabels(cleanText: string): string {
+  return cleanText.replace(
+    /(?:https?|ftp|irc):\/\/[^\s\[]+\[[^\]]*\]|link:[^\s\[]+\[[^\]]*\]/g,
+    "<LINK>",
+  );
+}
+
+function extractHashAnchorIds(cleanNoLinks: string): string[] {
+  return [
+    ...cleanNoLinks.matchAll(/\[#([A-Za-z_:][A-Za-z0-9_.:-]*)(?:\s*,[^\]]*)?\]/g),
+  ].map((m) => m[1]);
+}
+
+function extractDoubleBracketAnchorIds(cleanNoLinks: string): string[] {
+  return [
+    ...cleanNoLinks.matchAll(/\[\[([A-Za-z_:][A-Za-z0-9_.:-]*)(?:\s*,[^\]]*)?\]\]/g),
+  ].map((m) => m[1]);
+}
+
+function extractAdmonitionMarkers(cleanNoLinks: string): string[] {
+  const markers: string[] = [];
+  for (const m of cleanNoLinks.matchAll(
+    /^[ \t]*(?:(NOTE|TIP|IMPORTANT|WARNING|CAUTION):(?=\s)|\[(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\][ \t]*$)/gm,
+  )) {
+    markers.push(m[1] ? `${m[1]}:` : `[${m[2]}]`);
+  }
+  return markers;
+}
+
+function scanAnchorSpanIssues(
+  cleanNoLinks: string,
+  opts: { checkBalance: boolean; checkCjk: boolean },
+): string[] {
+  const issues: string[] = [];
+  const tagRe = /\[#([A-Za-z_:][A-Za-z0-9_.:-]*)(?:\s*,[^\]]*)?\](#{0,2})/g;
+  let tm: RegExpExecArray | null;
+
+  while ((tm = tagRe.exec(cleanNoLinks)) !== null) {
+    const [fullTag, id, hashes] = tm;
+    const tagStart = tm.index;
+    const bodyStart = tagStart + fullTag.length;
+
+    if (hashes === "") {
+      if (opts.checkBalance) {
+        const lineStart = cleanNoLinks.lastIndexOf("\n", tagStart - 1) + 1;
+        const lineEndIdx = cleanNoLinks.indexOf("\n", bodyStart);
+        const line = cleanNoLinks.slice(
+          lineStart,
+          lineEndIdx === -1 ? cleanNoLinks.length : lineEndIdx,
+        );
+        if (!/^\s*\[#[A-Za-z_:][A-Za-z0-9_.:-]*(?:\s*,[^\]]*)?\]\s*$/.test(line)) {
+          issues.push(
+            `[#isodir2-10] Inline anchor "[#${id}]" is missing its "#...#" or "##...##" text span.`,
+          );
+        }
+      }
+      continue;
+    }
+
+    if (hashes === "##") {
+      if (opts.checkBalance) {
+        const closeIdx = cleanNoLinks.indexOf("##", bodyStart);
+        if (closeIdx === -1) {
+          issues.push(`[#isodir2-10] Unclosed unconstrained anchor span "[#${id}]##...##".`);
+        } else if (
+          /\[#[A-Za-z_:][A-Za-z0-9_.:-]*/.test(cleanNoLinks.slice(bodyStart, closeIdx))
+        ) {
+          issues.push(
+            `[#isodir2-10] Anchor span "[#${id}]##" is missing its closing "##" before the next "[#...]" anchor.`,
+          );
+        }
+      }
+      continue;
+    }
+
+    // Single-hash span: [#id]#...#
+    if (opts.checkCjk) {
+      const prevChar = tagStart > 0 ? cleanNoLinks[tagStart - 1] : "";
+      if (CJK_IDEOGRAPH_RE.test(prevChar)) {
+        issues.push(
+          `[#isodir2-10] Single-hash span "[#${id}]#" touches Chinese character "${prevChar}" without spaces; use "[#${id}]##...##".`,
+        );
+      }
+    }
+
+    const rest = cleanNoLinks.slice(bodyStart);
+    const closeMatch = /(?<!\[)(?<!#)#(?!#)/.exec(rest);
+    if (!closeMatch) {
+      if (opts.checkBalance) {
+        issues.push(`[#isodir2-10] Unclosed anchor span "[#${id}]#...#".`);
+      }
+    } else {
+      const swallowsNextAnchor = /\[#[A-Za-z_:][A-Za-z0-9_.:-]*/.test(
+        rest.slice(0, closeMatch.index),
+      );
+      if (swallowsNextAnchor) {
+        if (opts.checkBalance) {
+          issues.push(
+            `[#isodir2-10] Anchor span "[#${id}]#" is missing its closing "#" before the next "[#...]" anchor.`,
+          );
+        }
+      } else if (opts.checkCjk) {
+        const afterChar = rest[closeMatch.index + 1] ?? "";
+        if (CJK_IDEOGRAPH_RE.test(afterChar)) {
+          issues.push(
+            `[#isodir2-10] Single-hash span "[#${id}]#...#" touches Chinese character "${afterChar}" without spaces; use "[#${id}]##...##".`,
+          );
+        }
+      }
+    }
+  }
+
+  return issues;
 }
 
 /**
@@ -586,12 +841,115 @@ export function validateTranslationStructure(
     }
   }
 
+  // 4b. Liquid template directives ({% ... %} and {{ ... }})
+  const enTemplates = countTokens(extractTemplateDirectives(en));
+  const zhTemplates = countTokens(extractTemplateDirectives(zh));
+  for (const [directive, count] of enTemplates) {
+    if ((zhTemplates.get(directive) ?? 0) < count) {
+      errors.push(`Missing template directive: ${directive}`);
+    }
+  }
+
   // 5. Headings are stored without leading AsciiDoc '=' markers or outer Chinese book-title quotes
   if (kind === "heading" && /^=+\s+/.test(zh.trim())) {
     errors.push("Heading translation must not start with AsciiDoc '=' markers.");
   }
   if (kind === "heading" && hasOuterBookTitleQuotes(zh)) {
     errors.push("Heading translation must not be wrapped in Chinese book-title quotes (《...》).");
+  }
+
+  // 6. Leaked {#...} STANDARDS.md rule identifiers
+  const enRuleIds = new Set(
+    [...en.matchAll(/\{#[a-z0-9-]+\}/gi)].map((m) => m[0].toLowerCase()),
+  );
+  const seenLeakedRuleIds = new Set<string>();
+  for (const m of zh.matchAll(/\{#[a-z0-9-]+\}/gi)) {
+    const token = m[0];
+    const lower = token.toLowerCase();
+    if (!enRuleIds.has(lower) && !seenLeakedRuleIds.has(lower)) {
+      seenLeakedRuleIds.add(lower);
+      errors.push(`[#standards-id] Do not output rule identifier "${token}" in translation.`);
+    }
+  }
+
+  // 7. AsciiDoc [#id] / [[id]] anchor conservation and [#isodir2-10] span balance / CJK adjacency
+  const enClean = stripVerbatimAndInlineCode(en);
+  const zhClean = stripVerbatimAndInlineCode(zh);
+  const enNoLinks = maskUrlBracketLabels(enClean);
+  const zhNoLinks = maskUrlBracketLabels(zhClean);
+
+  const enHashAnchors = countTokens(extractHashAnchorIds(enNoLinks));
+  const zhHashAnchors = countTokens(extractHashAnchorIds(zhNoLinks));
+  for (const [id, count] of enHashAnchors) {
+    if ((zhHashAnchors.get(id) ?? 0) < count) {
+      errors.push(`Missing AsciiDoc anchor: [#${id}]`);
+    }
+  }
+
+  const enDoubleAnchors = countTokens(extractDoubleBracketAnchorIds(enNoLinks));
+  const zhDoubleAnchors = countTokens(extractDoubleBracketAnchorIds(zhNoLinks));
+  for (const [id, count] of enDoubleAnchors) {
+    const excessHashForId = Math.max(
+      0,
+      (zhHashAnchors.get(id) ?? 0) - (enHashAnchors.get(id) ?? 0),
+    );
+    if ((zhDoubleAnchors.get(id) ?? 0) + excessHashForId < count) {
+      errors.push(`Missing AsciiDoc anchor: [[${id}]]`);
+    }
+  }
+
+  const enBalanceOk =
+    scanAnchorSpanIssues(enNoLinks, { checkBalance: true, checkCjk: false }).length === 0;
+  errors.push(
+    ...scanAnchorSpanIssues(zhNoLinks, { checkBalance: enBalanceOk, checkCjk: true }),
+  );
+
+  // 8. [#isodir2-10] Constrained single-underscore italic _..._ touching CJK without spaces
+  const zhProseForItalics = zhNoLinks
+    .replace(
+      /(?:insn|inst|csr|ext|extlink|insnlink|qty|cite|image)::?[A-Za-z0-9_.*+/:-]*\[[^\]]*\]/g,
+      "<MACRO>",
+    )
+    .replace(/<<[^>\n]+>>/g, "<XREF>")
+    .replace(/\[#[A-Za-z_:][A-Za-z0-9_.:-]*(?:\s*,[^\]]*)?\]/g, "<ANCHOR>")
+    .replace(/\[\[[A-Za-z_:][A-Za-z0-9_.:-]*(?:\s*,[^\]]*)?\]\]/g, "<ANCHOR>")
+    .replace(/(?:https?|ftp|irc):\/\/\S+/g, "<URL>");
+  const seenBadItalics = new Set<string>();
+  for (const m of zhProseForItalics.matchAll(
+    /(?<![A-Za-z0-9_])_([^\s_][^_\n]*?[^\s_]|[^\s_])_(?![A-Za-z0-9_])/g,
+  )) {
+    const start = m.index ?? 0;
+    const end = start + m[0].length;
+    const before = start > 0 ? zhProseForItalics[start - 1] : "";
+    const after = zhProseForItalics[end] ?? "";
+    if ((CJK_IDEOGRAPH_RE.test(before) || CJK_IDEOGRAPH_RE.test(after)) && !seenBadItalics.has(m[0])) {
+      seenBadItalics.add(m[0]);
+      errors.push(
+        `[#isodir2-10] Constrained italic "${m[0]}" touches Chinese characters without spaces; use "__...__".`,
+      );
+    }
+  }
+
+  // 9. [#gbt11-19] Verbatim AsciiDoc admonition markers
+  const enAdmonMarkers = countTokens(extractAdmonitionMarkers(enNoLinks));
+  const zhAdmonMarkers = countTokens(extractAdmonitionMarkers(zhNoLinks));
+  for (const [marker, count] of enAdmonMarkers) {
+    if ((zhAdmonMarkers.get(marker) ?? 0) < count) {
+      errors.push(`[#gbt11-19] Preserve AsciiDoc admonition marker "${marker}" verbatim.`);
+    }
+  }
+
+  // 10. [#style-5] Residual ASCII space after full-width Chinese punctuation (exempting AsciiDoc ` +\n`, table `|`/`!`, and bare URLs)
+  const trailingSpace =
+    /[、，。；：！？] +(?![ +]*(?:(?:\n|$)|[<>.^a-z0-9+]*[|!])|(?:https?|ftp|irc):\/\/|mailto:)/.exec(
+      zhClean,
+    );
+  if (trailingSpace) {
+    const idx = trailingSpace.index ?? 0;
+    const snippet = zhClean.slice(Math.max(0, idx - 6), idx + 14).replace(/\n/g, " ");
+    errors.push(
+      `[#style-5] Remove ASCII space after full-width Chinese punctuation near "${snippet}".`,
+    );
   }
 
   return { ok: errors.length === 0, errors };
@@ -659,6 +1017,42 @@ function resolveBaseUrl(
   return (
     baseUrl?.trim() || getProviderBaseUrlFromEnv(provider) || process.env.AI_BASE_URL?.trim() || undefined
   );
+}
+
+export function resolveReviewModel(options: {
+  provider?: string;
+  model?: string;
+  baseUrl?: string;
+  review?: ReviewModelOptions;
+}): (ReviewModelOptions & { provider: SupportedProvider }) | undefined {
+  const review = options.review;
+  if (!review) return undefined;
+  const translationProvider = resolveProvider(options.provider);
+  const provider = resolveProvider(review.provider ?? translationProvider);
+  const translationModel =
+    options.model?.trim() || process.env.AI_MODEL?.trim() || defaultModelForProvider(translationProvider);
+  const model = review.model.trim();
+  if (!model || model.toLowerCase() === translationModel.toLowerCase()) {
+    throw new Error("AI_REVIEW_MODEL must be set to a different model than the translation model");
+  }
+  if ((provider === "mock") !== (translationProvider === "mock")) {
+    throw new Error("The mock provider is supported only when both translation and review use it");
+  }
+  const inheritedBaseUrl = provider === "mock"
+    ? undefined
+    : provider === translationProvider
+      ? resolveBaseUrl(provider, options.baseUrl)
+      : getProviderBaseUrlFromEnv(provider);
+  const baseUrl = review.baseUrl?.trim() || inheritedBaseUrl;
+  const apiKey = review.apiKey?.trim() || undefined;
+  if (
+    provider !== "mock" &&
+    baseUrl?.replace(/\/+$/, "") !== inheritedBaseUrl?.replace(/\/+$/, "") &&
+    !apiKey
+  ) {
+    throw new Error("AI_REVIEW_API_KEY is required for a separate AI_REVIEW_BASE_URL");
+  }
+  return { ...review, model, provider, baseUrl, apiKey };
 }
 
 function extractSseReasoningDelta(line: string): string {
@@ -742,31 +1136,25 @@ function getLanguageModel(
   modelId: string,
   effectiveBaseUrl?: string,
   fetchObserver?: { current?: FetchObserver },
+  apiKey?: string,
 ): LanguageModel {
   const customFetch = createObservedFetch(provider, fetchObserver);
+  const options = {
+    ...(effectiveBaseUrl ? { baseURL: effectiveBaseUrl } : {}),
+    ...(apiKey ? { apiKey } : {}),
+    fetch: customFetch,
+  };
   switch (provider) {
     case "deepseek":
-      return createDeepSeek({
-        ...(effectiveBaseUrl ? { baseURL: effectiveBaseUrl } : {}),
-        fetch: customFetch,
-      })(modelId);
+      return createDeepSeek(options)(modelId);
     case "google":
-      return createGoogleGenerativeAI({
-        ...(effectiveBaseUrl ? { baseURL: effectiveBaseUrl } : {}),
-        fetch: customFetch,
-      })(modelId);
+      return createGoogleGenerativeAI(options)(modelId);
     case "openai":
       // Use Chat Completions (`.chat`) so custom `OPENAI_BASE_URL` / `AI_BASE_URL` gateways
       // receive `chat.completions` + `stream_options: { include_usage: true }`.
-      return createOpenAI({
-        ...(effectiveBaseUrl ? { baseURL: effectiveBaseUrl } : {}),
-        fetch: customFetch,
-      }).chat(modelId);
+      return createOpenAI(options).chat(modelId);
     case "anthropic":
-      return createAnthropic({
-        ...(effectiveBaseUrl ? { baseURL: effectiveBaseUrl } : {}),
-        fetch: customFetch,
-      })(modelId);
+      return createAnthropic(options)(modelId);
   }
 }
 
@@ -884,7 +1272,7 @@ function mockTranslateUnit(target: TranslationTarget): string {
       .join("\n");
   }
 
-  if (target.kind === "block") {
+  if (target.kind === "block" || target.kind === "paragraph") {
     const lines = text.split("\n");
     const out: string[] = [];
     let inserted = false;
@@ -896,16 +1284,27 @@ function mockTranslateUnit(target: TranslationTarget): string {
         trimmed === "****" ||
         trimmed === "--" ||
         trimmed === "____" ||
+        trimmed === "|===" ||
+        trimmed === "!===" ||
         trimmed.startsWith("[") ||
-        trimmed.startsWith(".");
+        /^\.[^\s.]/.test(trimmed) ||
+        /^(?:\{%-?[\s\S]*?-?%\}|\{\{[\s\S]*?\}\})$/.test(trimmed);
       if (!isStructural && !inserted && trimmed.length > 0) {
-        out.push(`[ZH] ${line}`);
         inserted = true;
+        const markerMatch =
+          /^([ \t]*(?:=+\s+|(?:NOTE|TIP|IMPORTANT|WARNING|CAUTION):\s+|(?:\*+|\.+|-)\s+|[|!]\s+))(.+)$/.exec(
+            line,
+          );
+        if (markerMatch) {
+          out.push(`${markerMatch[1]}[ZH] ${markerMatch[2]}`);
+        } else {
+          out.push(`[ZH] ${line}`);
+        }
       } else {
         out.push(line);
       }
     }
-    return out.join("\n");
+    return inserted ? out.join("\n") : `[ZH] ${text}`;
   }
 
   return `[ZH] ${text}`;
@@ -935,8 +1334,12 @@ export function estimateTokens(text: string): number {
   return Math.ceil(ascii / 3.5 + nonAscii * 1.1);
 }
 
-function estimateTargetOutputTokens(target: TranslationTarget): number {
+export function estimateTargetOutputTokens(target: { en: string }): number {
   return 28 + Math.ceil(estimateTokens(target.en) * 1.35);
+}
+
+export function resolveOutputBudget(explicit?: number): number {
+  return resolveTokenBudget(explicit, "AI_MAX_OUTPUT_TOKENS", DEFAULT_MAX_OUTPUT_TOKENS);
 }
 
 function resolveTokenBudget(
@@ -945,7 +1348,7 @@ function resolveTokenBudget(
   fallback: number,
 ): number {
   if (explicit !== undefined) {
-    if (!Number.isFinite(explicit) || explicit <= 0) {
+    if (!Number.isFinite(explicit) || explicit < 1) {
       throw new Error(`Invalid ${envKey} value: ${explicit}`);
     }
     return Math.floor(explicit);
@@ -1031,12 +1434,21 @@ export function hasActiveGlossaryContent(glossaryMarkdown: string): boolean {
   return false;
 }
 
-export function buildSystemPrompt(glossaryMarkdown: string, standardsMarkdown?: string): string {
+function resolveRuleFiles(glossaryMarkdown: string, standardsMarkdown?: string): TranslationRuleFiles {
   const resolvedStandards = (standardsMarkdown ?? getDefaultStandardsMarkdown()).trim();
-  const hasStandards = resolvedStandards.length > 0;
-  const hasGlossary = hasActiveGlossaryContent(glossaryMarkdown);
-  const trimmedGlossary = glossaryMarkdown.trim();
+  return {
+    ...(resolvedStandards ? { "STANDARDS.md": resolvedStandards } : {}),
+    ...(hasActiveGlossaryContent(glossaryMarkdown) ? { "GLOSSARY.md": glossaryMarkdown.trim() } : {}),
+  };
+}
 
+export function buildSystemPrompt(glossaryMarkdown: string, standardsMarkdown?: string): string {
+  return buildTranslationPrompt(resolveRuleFiles(glossaryMarkdown, standardsMarkdown));
+}
+
+function buildTranslationPrompt(rules: TranslationRuleFiles): string {
+  const hasStandards = Boolean(rules["STANDARDS.md"]);
+  const hasGlossary = Boolean(rules["GLOSSARY.md"]);
   const ruleInstructions: string[] = [];
   if (hasStandards && hasGlossary) {
     ruleInstructions.push(
@@ -1052,23 +1464,28 @@ export function buildSystemPrompt(glossaryMarkdown: string, standardsMarkdown?: 
     );
   }
 
-  const ruleBlocks: string[] = [];
-  if (hasStandards) {
-    ruleBlocks.push(`<rule_file name="STANDARDS.md">\n${resolvedStandards}\n</rule_file>`);
-  }
-  if (hasGlossary) {
-    ruleBlocks.push(`<rule_file name="GLOSSARY.md">\n${trimmedGlossary}\n</rule_file>`);
-  }
+  const ruleBlocks = Object.entries(rules).map(
+    ([file, body]) => `<rule_file name="${file}">\n${body}\n</rule_file>`,
+  );
+
+  const activeRulesPhrase =
+    hasStandards && hasGlossary
+      ? "STANDARDS.md or GLOSSARY.md"
+      : hasStandards
+        ? "STANDARDS.md"
+        : hasGlossary
+          ? "GLOSSARY.md"
+          : "the translation rules";
 
   return [
     "You are translating the official RISC-V Instruction Set Manual into Simplified Chinese.",
     ...ruleInstructions,
-    "Preserve all AsciiDoc structure, inline code backticks (`...`), cross-references (<<...>>), math (stem:[...], latexmath:[...]), RISC-V custom inline macros (insn:...[], csr:...[], ext:...[], extlink:...[], insnlink:...[], qty:...[]; normalize legacy inst:...[] to insn:...[], and never wrap these macros in backticks), and numeric/hex literals exactly.",
+    "Preserve all AsciiDoc structure, inline code backticks (`...`), cross-references (<<...>>), math (stem:[...], latexmath:[...]), RISC-V custom inline macros (insn:...[], csr:...[], ext:...[], extlink:...[], insnlink:...[], qty:...[]; normalize legacy inst:...[] to insn:...[], and never wrap these macros in backticks), template directives ({% ... %}, {{ ... }}), and numeric/hex literals exactly.",
     "When _..._, *...*, or [#id]#...# touches Chinese characters without spaces, use unconstrained double delimiters (__...__, **...**, [#id]##...##); translate AsciiDoc curved quotes (\"`...`\", '`...`') into Chinese quotation marks (“...”, ‘...’) without inner backticks (never write “`...`”).",
     "Keep all Arabic numerals (e.g., 0, 1, 2, 32) as digits; do not convert them into Chinese numerals (e.g., 一, 二, 两) or Unicode superscripts.",
     "Heading units contain plain title text without leading `= `/`== ` markers; do NOT add leading `=` markers or wrap standalone headings/volume titles in Chinese book-title quotes (《...》).",
     "Unwrapped text outside <unit> is read-only chapter context (already-translated blocks appear as English followed by their Simplified Chinese translation); translate ONLY <unit> blocks and output ONLY Simplified Chinese.",
-    "When a <translation_reference unit_id=\"...\"> block (<diff> and <reference_translation>) precedes a <unit>, <diff> shows word-level additions and removals from the reference English to the current <unit>: modify only the clauses affected by <diff> and strictly match the current <unit>'s own backticks, macros, and anchor markup, while keeping unaffected clauses of <reference_translation> intact.",
+    `When a <translation_reference unit_id="..."> block (<diff> and <reference_translation>) precedes a <unit>, <diff> shows word-level additions and removals from the reference English to the current <unit>: modify only the clauses affected by <diff> and strictly match the current <unit>'s own backticks, macros, and anchor markup, while keeping unaffected clauses of <reference_translation> intact unless they violate ${activeRulesPhrase}.`,
     "When <target_ids> is present at the end of the user message, output translations ONLY for those listed unit IDs.",
     ...(ruleBlocks.length > 0 ? ["", ruleBlocks.join("\n\n")] : []),
     "",
@@ -1326,6 +1743,10 @@ function buildRetryPrompt(
   return lines.join("\n");
 }
 
+function normalizeTranslation(zh: string, kind: BlockKind): string {
+  return kind === "heading" ? stripOuterBookTitleQuotes(stripHeadingMarkers(zh)) : zh;
+}
+
 /**
  * Translates target units within one chapter file using an immutable XML system prefix
  * (for cross-chapter KV prefix caching), full-file user context when within input budget
@@ -1344,18 +1765,16 @@ export async function translateChapterBatch(
   const reasoningEffort = resolveReasoningEffort(opts.reasoningEffort);
   const modelId =
     opts.model?.trim() || process.env.AI_MODEL?.trim() || defaultModelForProvider(provider);
+  const review = resolveReviewModel(opts);
   const maxInputTokens = resolveTokenBudget(
     opts.maxInputTokens,
     "AI_MAX_INPUT_TOKENS",
     DEFAULT_MAX_INPUT_TOKENS,
   );
-  const maxOutputTokens = resolveTokenBudget(
-    opts.maxOutputTokens,
-    "AI_MAX_OUTPUT_TOKENS",
-    DEFAULT_MAX_OUTPUT_TOKENS,
-  );
+  const maxOutputTokens = resolveOutputBudget(opts.maxOutputTokens);
 
-  const systemPrompt = buildSystemPrompt(opts.glossaryMarkdown, opts.standardsMarkdown);
+  const rules = resolveRuleFiles(opts.glossaryMarkdown, opts.standardsMarkdown);
+  const systemPrompt = buildTranslationPrompt(rules);
   const systemTokens = estimateTokens(systemPrompt);
   const bodyBudget = Math.max(256, maxInputTokens - systemTokens - 320);
 
@@ -1377,6 +1796,57 @@ export async function translateChapterBatch(
 
   const tier3InputCap = sharedChapterBody === null ? Math.max(128, Math.floor(bodyBudget * 0.8)) : null;
   const passes = sliceTargetsIntoPasses(opts.targets, maxOutputTokens, tier3InputCap);
+  const reviewLanguageModel = review && review.provider !== "mock"
+    ? getLanguageModel(review.provider, review.model, review.baseUrl, undefined, review.apiKey)
+    : undefined;
+  const completePass = async (
+    candidates: Map<string, { zh: string; status: TranslationStatus }>,
+    passIdx: number,
+    repair?: RepairTranslations,
+  ): Promise<boolean | void> => {
+    let passResults = candidates;
+    if (review && candidates.size > 0) {
+      opts.onReviewStart?.();
+      const accepted = await reviewTranslationPass({
+        rules,
+        chapterTitle: opts.chapterTitle,
+        chapterBlocks: opts.chapterBlocks.map((block) => {
+          const previousPass = results.get(block.unit_id);
+          return previousPass ? { ...block, zh: previousPass.zh } : block;
+        }),
+        candidates: passes[passIdx].flatMap((target) => {
+          const candidate = candidates.get(target.unit_id);
+          return candidate ? [{ ...target, zh: candidate.zh }] : [];
+        }),
+        estimateTokens,
+        maxInputTokens: review.maxInputTokens,
+        deadlineAt: opts.deadlineAt,
+        abortSignal: opts.abortSignal,
+        onOutcome: opts.onReviewOutcome,
+        onAccepted: opts.onReviewedUnit,
+        generate: async ({ system, prompt, unitIds, signal }) => {
+          if (!reviewLanguageModel) {
+            return JSON.stringify({
+              reviews: unitIds.map((unit_id) => ({ unit_id, verdict: "pass", findings: [] })),
+            });
+          }
+          const response = await generateText({
+            model: reviewLanguageModel,
+            instructions: system,
+            prompt,
+            abortSignal: signal,
+            maxRetries: 1,
+          });
+          return response.finishReason === "stop" ? response.text : "";
+        },
+        repair: repair ?? (async () => new Map()),
+      });
+      passResults = new Map();
+      for (const [id, zh] of accepted) passResults.set(id, { zh, status: "machine" });
+    }
+    for (const [id, entry] of passResults) results.set(id, entry);
+    return opts.onPassComplete?.(passResults, { passIndex: passIdx, totalPasses: passes.length });
+  };
 
   if (provider === "mock") {
     for (let passIdx = 0; passIdx < passes.length; passIdx++) {
@@ -1409,10 +1879,7 @@ export async function translateChapterBatch(
       const estimator = createStreamingTokenEstimator();
       for (const target of passes[passIdx]) {
         const rawZh = mockTranslateUnit(target);
-        const zh =
-          target.kind === "heading"
-            ? stripOuterBookTitleQuotes(stripHeadingMarkers(rawZh))
-            : rawZh;
+        const zh = normalizeTranslation(rawZh, target.kind);
         const validation = validateTranslationStructure(target.en, zh, target.kind);
         if (!validation.ok) {
           throw new Error(
@@ -1423,7 +1890,6 @@ export async function translateChapterBatch(
         const entry = { zh, status };
         estimator.add(zh);
         passResults.set(target.unit_id, entry);
-        results.set(target.unit_id, entry);
       }
       opts.onLlmProgress?.({
         phase: "finish",
@@ -1435,7 +1901,7 @@ export async function translateChapterBatch(
         totalPasses: passes.length,
         attempt: 1,
       });
-      const cont = opts.onPassComplete?.(passResults, { passIndex: passIdx, totalPasses: passes.length });
+      const cont = await completePass(passResults, passIdx);
       if (cont === false) break;
     }
     return results;
@@ -1444,6 +1910,34 @@ export async function translateChapterBatch(
   const effectiveBaseUrl = resolveBaseUrl(provider, opts.baseUrl);
   const fetchObserver: { current?: FetchObserver } = {};
   const languageModel = getLanguageModel(provider, modelId, effectiveBaseUrl, fetchObserver);
+  const repair: RepairTranslations = async (entries, abortSignal) => {
+    const prompt = [
+      "Translate only the following target units again and fix the cited violations. Retain all other correct content.",
+      ...entries.map(({ candidate }) => formatTargetBlock({
+        unit_id: candidate.unit_id, en: candidate.en, kind: candidate.kind,
+      })),
+      "The JSON below contains the previous candidates and independent review findings. Use them as feedback data.",
+      JSON.stringify(entries.map(({ candidate, findings }) => ({
+        unit_id: candidate.unit_id, previous_candidate: candidate.zh, findings,
+      }))),
+      PROMPT_FOOTER,
+    ].join("\n\n");
+    const messages: TranslationChatMessage[] = [{ role: "user", content: prompt }];
+    const response = await runGenerateCall(
+      { model: languageModel, system: systemPrompt, messages, prompt, reasoningEffort, abortSignal },
+      estimatePromptTokens(systemPrompt, messages),
+      fetchObserver,
+    );
+    const returned = new Map(response.object.translations.map(({ unit_id, zh }) => [unit_id, zh]));
+    const repairs = new Map<string, string>();
+    for (const { candidate } of entries) {
+      const rawZh = returned.get(candidate.unit_id);
+      if (rawZh === undefined) continue;
+      const zh = normalizeTranslation(rawZh, candidate.kind);
+      if (validateTranslationStructure(candidate.en, zh, candidate.kind).ok) repairs.set(candidate.unit_id, zh);
+    }
+    return repairs;
+  };
   const langsmithConfig = resolveLangSmithConfig();
   const trace = langsmithConfig
     ? new LangSmithBatchTrace(langsmithConfig, {
@@ -1457,6 +1951,7 @@ export async function translateChapterBatch(
     : null;
 
   const maxValidationAttempts = 3; // 1 initial failure + up to 2 validation retries
+  const maxEmptyResponseRetries = 2;
 
   try {
     for (let passIdx = 0; passIdx < passes.length; passIdx++) {
@@ -1467,8 +1962,9 @@ export async function translateChapterBatch(
       let retryErrors = new Map<string, string[]>();
       let previousFailedZh = new Map<string, string>();
       let validationFailures = 0;
+      let emptyResponseRetries = 0;
       let totalCalls = 0;
-      const maxTotalCalls = passTargets.length + 3;
+      const maxTotalCalls = passTargets.length + maxValidationAttempts + maxEmptyResponseRetries;
 
       let messages: TranslationChatMessage[] = [
         {
@@ -1571,6 +2067,7 @@ export async function translateChapterBatch(
               exactOutput: response.exactOutput,
               tokPerSec: response.tokPerSec,
               genMs: response.genMs,
+              cachedInputTokens: response.usage?.cachedInputTokens,
               passIndex: passIdx,
               totalPasses: passes.length,
               attempt: displayAttempt,
@@ -1613,6 +2110,7 @@ export async function translateChapterBatch(
                   exactInput: response.exactInput,
                   outputTokens: response.outputTokens,
                   exactOutput: response.exactOutput,
+                  cachedInputTokens: salvageUsage?.cachedInputTokens,
                   passIndex: passIdx,
                   totalPasses: passes.length,
                   attempt: displayAttempt,
@@ -1657,6 +2155,7 @@ export async function translateChapterBatch(
             returnedMap.set(item.unit_id, item.zh);
           }
 
+          const isEmptyResponse = response.text.trim().length === 0;
           const nextPending: TranslationTarget[] = [];
           const nextErrors = new Map<string, string[]>();
           const nextFailedZh = new Map<string, string>();
@@ -1666,14 +2165,15 @@ export async function translateChapterBatch(
             const rawZh = returnedMap.get(target.unit_id);
             if (rawZh === undefined) {
               nextPending.push(target);
-              nextErrors.set(target.unit_id, ["Missing unit_id in model output."]);
+              nextErrors.set(target.unit_id, [
+                isEmptyResponse
+                  ? "Empty model response (no text content returned)."
+                  : "Missing unit_id in model output.",
+              ]);
               continue;
             }
 
-            const zh =
-              target.kind === "heading"
-                ? stripOuterBookTitleQuotes(stripHeadingMarkers(rawZh))
-                : rawZh;
+            const zh = normalizeTranslation(rawZh, target.kind);
             const check = validateTranslationStructure(target.en, zh, target.kind);
             if (!check.ok) {
               if (isVerbose(3)) {
@@ -1688,7 +2188,6 @@ export async function translateChapterBatch(
             const status: TranslationStatus = "machine";
             const entry = { zh, status };
             passResults.set(target.unit_id, entry);
-            results.set(target.unit_id, entry);
             succeededCount++;
           }
 
@@ -1723,6 +2222,24 @@ export async function translateChapterBatch(
                 }),
               },
             ];
+          } else if (isEmptyResponse) {
+            // Do not push an empty assistant turn onto `messages`: keep the prior prompt/feedback
+            // intact so retries start from a clean context and preserve KV-cache hits.
+            if (emptyResponseRetries < maxEmptyResponseRetries) {
+              emptyResponseRetries++;
+              vlog(
+                2,
+                `llm${passPrefix}: empty model response (finishReason=${response.finishReason ?? "unknown"}); retrying cleanly (${emptyResponseRetries}/${maxEmptyResponseRetries})`,
+              );
+              if (nextErrors.size > 0) {
+                trace?.recordValidationRetry(displayAttempt, nextErrors);
+              }
+            } else {
+              validationFailures++;
+              if (nextErrors.size > 0) {
+                trace?.recordValidationRetry(validationFailures, nextErrors);
+              }
+            }
           } else {
             validationFailures++;
             if (nextErrors.size > 0) {
@@ -1755,12 +2272,12 @@ export async function translateChapterBatch(
         }
 
         passFlushed = true;
-        const cont = opts.onPassComplete?.(passResults, { passIndex: passIdx, totalPasses: passes.length });
+        const cont = await completePass(passResults, passIdx, repair);
         if (cont === false) break;
       } catch (passErr) {
         if (!passFlushed && passResults.size > 0) {
           passFlushed = true;
-          opts.onPassComplete?.(passResults, { passIndex: passIdx, totalPasses: passes.length });
+          await completePass(passResults, passIdx, repair);
         }
         throw passErr;
       }

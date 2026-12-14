@@ -22,9 +22,10 @@ import {
   MIN_PARALLEL_ITEMS,
   MIN_PARALLEL_SNAPSHOTS,
 } from "../parallel/index.ts";
-import { computeUnitId, hasOuterBookTitleQuotes } from "../parser/hash.ts";
+import { computeUnitId } from "../parser/hash.ts";
 import { createProgress } from "../progress.ts";
 import { parseUnitToml } from "../toml/index.ts";
+import { validateTranslationStructure } from "../translate/index.ts";
 
 export interface ValidateDataOptions {
   jobs?: number;
@@ -182,15 +183,13 @@ export function validateUnitsBatch(files: string[], dataDir: string): ValidateUn
           `Unit content hash mismatch for ${rel}: unit_id ${unit.unit_id} != computed ${expectedId}`,
         );
       }
-      if (unit.kind === "heading") {
-        if (/^=+\s+/.test(unit.en.trim())) {
-          errors.push(`Heading unit ${rel} still has leading '=' markers in en`);
-        }
-        if (unit.translatable && /^=+\s+/.test(unit.zh.trim())) {
-          errors.push(`Heading unit ${rel} has leading '=' markers in zh`);
-        }
-        if (unit.translatable && hasOuterBookTitleQuotes(unit.zh)) {
-          errors.push(`Heading unit ${rel} is wrapped in Chinese book-title quotes (《...》) in zh`);
+      if (unit.kind === "heading" && /^=+\s+/.test(unit.en.trim())) {
+        errors.push(`Heading unit ${rel} still has leading '=' markers in en`);
+      }
+      if (unit.translatable && unit.zh.trim().length > 0) {
+        const check = validateTranslationStructure(unit.en, unit.zh, unit.kind);
+        for (const err of check.errors) {
+          errors.push(`Unit ${rel} failed translation validation: ${err}`);
         }
       }
       if (isVerbose(3)) vlog(3, `validate unit ${rel} (${unit.kind}) OK`);

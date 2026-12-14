@@ -493,6 +493,7 @@ describe("resolveAppConfig", () => {
       GOOGLE_GENERATIVE_AI_API_KEY: "(not set)",
       OPENAI_API_KEY: "(not set)",
       ANTHROPIC_API_KEY: "(not set)",
+      AI_REVIEW_API_KEY: "(not set)",
       LANGSMITH_API_KEY: "(set)",
     });
   });

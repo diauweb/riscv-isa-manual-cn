@@ -250,6 +250,315 @@ describe("validateTranslationStructure", () => {
       ),
     ).toEqual({ ok: true, errors: [] });
   });
+
+  it("rejects leaked {#...} STANDARDS.md rule identifiers while allowing source tokens", () => {
+    const leaked = validateTranslationStructure(
+      "Software should not write this.",
+      "软件不宜写入此字段。{#gbt11-8} {#style-1}",
+    );
+    expect(leaked.ok).toBe(false);
+    expect(leaked.errors).toEqual([
+      '[#standards-id] Do not output rule identifier "{#gbt11-8}" in translation.',
+      '[#standards-id] Do not output rule identifier "{#style-1}" in translation.',
+    ]);
+
+    expect(
+      validateTranslationStructure(
+        "Keep token {#foo} verbatim.",
+        "原样保留标记 {#foo}。",
+      ),
+    ).toEqual({ ok: true, errors: [] });
+  });
+
+  it("enforces [#id] / [[id]] anchor conservation, delimiter balance, and CJK adjacency", () => {
+    // Dropped or altered [#norm:...] and [[id]] anchors
+    const droppedHash = validateTranslationStructure(
+      "[#norm:a-b]#First sentence.# [[sec-x]]",
+      "第一句。[[sec-x]]",
+    );
+    expect(droppedHash.ok).toBe(false);
+    expect(droppedHash.errors).toContain("Missing AsciiDoc anchor: [#norm:a-b]");
+
+    const mutatedHash = validateTranslationStructure(
+      "[#norm:a-b]#First sentence.#",
+      "[#norm:a_b]#第一句。# ",
+    );
+    expect(mutatedHash.ok).toBe(false);
+    expect(mutatedHash.errors).toContain("Missing AsciiDoc anchor: [#norm:a-b]");
+
+    const droppedDouble = validateTranslationStructure(
+      "[[sec-x]]\nSection text.",
+      "章节正文。",
+    );
+    expect(droppedDouble.ok).toBe(false);
+    expect(droppedDouble.errors).toContain("Missing AsciiDoc anchor: [[sec-x]]");
+
+    // Single-hash span touching CJK before or after
+    const cjkBefore = validateTranslationStructure(
+      "Prefix [#norm:x]#text#.",
+      "前文[#norm:x]#文本#。",
+    );
+    expect(cjkBefore.ok).toBe(false);
+    expect(cjkBefore.errors.some((e) => e.includes("[#isodir2-10]"))).toBe(true);
+
+    const cjkAfter = validateTranslationStructure(
+      "[#norm:x]#text# suffix.",
+      "[#norm:x]#文本#后文。",
+    );
+    expect(cjkAfter.ok).toBe(false);
+    expect(cjkAfter.errors.some((e) => e.includes("[#isodir2-10]"))).toBe(true);
+
+    // Double-hash ##...## touching CJK and space-separated single-hash #...# pass
+    expect(
+      validateTranslationStructure(
+        "Prefix [#norm:x]#text# suffix.",
+        "前文[#norm:x]##文本##后文。",
+      ),
+    ).toEqual({ ok: true, errors: [] });
+    expect(
+      validateTranslationStructure(
+        "[#norm:a]#First.# [#norm:b]#Second.#",
+        "[#norm:a]##第一句。##[#norm:b]##第二句。##",
+      ),
+    ).toEqual({ ok: true, errors: [] });
+    expect(
+      validateTranslationStructure(
+        "[#norm:a]#First.# [#norm:b]#Second.#",
+        "[#norm:a]#第一句。# [#norm:b]#第二句。#",
+      ),
+    ).toEqual({ ok: true, errors: [] });
+
+    // Mismatched ## vs # and dropped closing # before next [#norm:...]
+    const mismatched = validateTranslationStructure(
+      "[#norm:a]#First.# [#norm:b]#Second.#",
+      "[#norm:a]##第一句。#，[#norm:b]#第二句。##",
+    );
+    expect(mismatched.ok).toBe(false);
+    expect(mismatched.errors.some((e) => e.includes("missing its closing"))).toBe(true);
+
+    const swallowed = validateTranslationStructure(
+      "[#norm:a]#First.# [#norm:b]#Second.#",
+      "[#norm:a]#第一句。[#norm:b]#第二句。# ",
+    );
+    expect(swallowed.ok).toBe(false);
+    expect(swallowed.errors.some((e) => e.includes("missing its closing"))).toBe(true);
+
+    // Upstream malformed unclosed [#norm:...] span exempts balance check without false error
+    expect(
+      validateTranslationStructure(
+        "[#norm:broken]#Unclosed upstream span.",
+        "[#norm:broken]#上游未闭合片段。",
+      ),
+    ).toEqual({ ok: true, errors: [] });
+
+    // GitHub PR links like https://...[#505] are not treated as [#id] inline anchors
+    expect(
+      validateTranslationStructure(
+        ". Bump version. https://github.com/riscv/riscv-debug-spec/pull/505[#505]",
+        ". 提升版本。 https://github.com/riscv/riscv-debug-spec/pull/505[#505]",
+        "list",
+      ),
+    ).toEqual({ ok: true, errors: [] });
+  });
+
+  it("catches constrained _..._ italics touching CJK while allowing __...__, punctuation, snake_case, and arithmetic *", () => {
+    const badIdent = validateTranslationStructure(
+      "This is called _VMIDLEN_.",
+      "这称为_VMIDLEN_。",
+    );
+    expect(badIdent.ok).toBe(false);
+    expect(badIdent.errors).toEqual([
+      '[#isodir2-10] Constrained italic "_VMIDLEN_" touches Chinese characters without spaces; use "__...__".',
+    ]);
+
+    const badCjk = validateTranslationStructure(
+      "Program order does _not_ require this.",
+      "程序顺序_不_要求此行为。",
+    );
+    expect(badCjk.ok).toBe(false);
+    expect(badCjk.errors).toEqual([
+      '[#isodir2-10] Constrained italic "_不_" touches Chinese characters without spaces; use "__...__".',
+    ]);
+
+    expect(
+      validateTranslationStructure(
+        "Called _VMIDLEN_ and does _not_ require `a_b_c`; SEW*SEW gives 2*SEW.",
+        "称为__VMIDLEN__（_VMIDLEN_），且__不__要求 `a_b_c` 或 x_y_z；SEW 位*SEW 位乘法生成 2*SEW 位乘积。",
+      ),
+    ).toEqual({ ok: true, errors: [] });
+  });
+
+  it("enforces verbatim uppercase AsciiDoc admonition markers without rejecting plain prose or fenced comments", () => {
+    const translatedTag = validateTranslationStructure(
+      "NOTE: Keep the tag.",
+      "注：保留标签。",
+    );
+    expect(translatedTag.ok).toBe(false);
+    expect(translatedTag.errors).toEqual([
+      '[#gbt11-19] Preserve AsciiDoc admonition marker "NOTE:" verbatim.',
+    ]);
+
+    const convertedBlock = validateTranslationStructure(
+      "NOTE: Keep inline.",
+      "[NOTE]\n====\n保持行内。\n====",
+      "block",
+    );
+    expect(convertedBlock.ok).toBe(false);
+    expect(convertedBlock.errors).toEqual([
+      '[#gbt11-19] Preserve AsciiDoc admonition marker "NOTE:" verbatim.',
+    ]);
+
+    expect(
+      validateTranslationStructure(
+        "Note: plain sentence with FOOTNOTE: and\n```\n# NOTE: comment\n```",
+        "注：普通句含 FOOTNOTE: 且\n```\n# 注意：注释\n```",
+      ),
+    ).toEqual({ ok: true, errors: [] });
+  });
+
+  it("rejects residual ASCII spaces after full-width Chinese punctuation while exempting AsciiDoc syntax spaces", () => {
+    const spaceAfterPeriod = validateTranslationStructure(
+      "Unprivileged state. For RV32I, keep going.",
+      "非特权状态。 对于 RV32I，继续。",
+    );
+    expect(spaceAfterPeriod.ok).toBe(false);
+    expect(spaceAfterPeriod.errors.some((e) => e.includes("[#style-5]"))).toBe(true);
+
+    const spaceBeforeNorm = validateTranslationStructure(
+      "Standard. [#norm:v_fp]#All ops.#",
+      "浮点标准。  [#norm:v_fp]##所有操作。##",
+    );
+    expect(spaceBeforeNorm.ok).toBe(false);
+    expect(spaceBeforeNorm.errors.some((e) => e.includes("[#style-5]"))).toBe(true);
+
+    expect(
+      validateTranslationStructure(
+        "Line one. +\nLine two.",
+        "第一行。 +\n第二行。",
+      ),
+    ).toEqual({ ok: true, errors: [] });
+
+    expect(
+      validateTranslationStructure(
+        "|===\n| Col A. | Col B\n| Addr: >|base\n|===",
+        "|===\n| 第一列。 | 第二列\n| 地址： >|base\n|===",
+        "table",
+      ),
+    ).toEqual({ ok: true, errors: [] });
+
+    expect(
+      validateTranslationStructure(
+        "```\n// 注释： hello\n```",
+        "```\n// 注释： hello\n```",
+        "code",
+      ),
+    ).toEqual({ ok: true, errors: [] });
+
+    expect(
+      validateTranslationStructure(
+        '[separator="!"]\n!===\n! Sentence. ! Next\n!===\n',
+        '[separator="!"]\n!===\n! 完整句子。 ! 下一列\n!===\n',
+        "paragraph",
+      ),
+    ).toEqual({ ok: true, errors: [] });
+  });
+
+  it("conserves Liquid template directives and handles UDB admonition/when/heading blocks under mock translation", async () => {
+    const enTmpl =
+      "Programmable event selector {%- if extensions.Sscofpmf -%} and bit [XLEN-1:{{ derived.va_size - 1 }}]{%- endif -%}.";
+    const zhOk =
+      "可编程事件选择器 {% if extensions.Sscofpmf %} 及位 [XLEN-1:{{ derived.va_size - 1 }}] {% endif %}。";
+    const zhMissing =
+      "可编程事件选择器及位 [XLEN-1:{{ derived.va_size - 1 }}]。";
+    expect(validateTranslationStructure(enTmpl, zhOk)).toEqual({ ok: true, errors: [] });
+    const missingRes = validateTranslationStructure(enTmpl, zhMissing);
+    expect(missingRes.ok).toBe(false);
+    expect(missingRes.errors).toContain("Missing template directive: {% if extensions.Sscofpmf %}");
+
+    const mockInputs = [
+      "NOTE: The rationale to not include Q.",
+      '[when="COUNTINHIBIT_EN[31] == true"]\nWhen set, counter stops.',
+      "== Scope and Goal\nAn ISA contract.",
+      "* false: not implemented\n* true: implemented",
+    ];
+    const batch = await translateChapterBatch({
+      glossaryMarkdown: "",
+      chapterTitle: "UDB Edge Cases",
+      chapterBlocks: mockInputs.map((en, i) => ({
+        unit_id: i.toString(16).padStart(32, "0"),
+        kind: "paragraph" as const,
+        en,
+      })),
+      targets: mockInputs.map((en, i) => ({
+        unit_id: i.toString(16).padStart(32, "0"),
+        kind: "paragraph" as const,
+        en,
+      })),
+      provider: "mock",
+    });
+    expect(batch.get("0".repeat(32))?.zh).toBe("NOTE: [ZH] The rationale to not include Q.");
+    expect(batch.get("0".repeat(31) + "1")?.zh).toBe(
+      '[when="COUNTINHIBIT_EN[31] == true"]\n[ZH] When set, counter stops.',
+    );
+    expect(batch.get("0".repeat(31) + "2")?.zh).toBe("== [ZH] Scope and Goal\nAn ISA contract.");
+    expect(batch.get("0".repeat(31) + "3")?.zh).toBe("* [ZH] false: not implemented\n* true: implemented");
+  });
+
+  it("ignores unmatched/stray upstream backticks while preserving valid inline code spans and anchors", () => {
+    // 1. hstatus.VTVM pattern: `'Virtual Instruction`` (single quote + backtick)
+    const vtvmEn =
+      "When set, a 'Virtual Instruction` trap occurs when executing an `sfence.vma`, `sinval.vma`,\nor an explicit CSR access of the `satp` (really `vsatp`) register when in VS-mode.";
+    const vtvmZh =
+      "置位时，在 VS 模式下执行 `sfence.vma`、`sinval.vma`，或对 `satp`（实际为 `vsatp`）寄存器进行显式 CSR 访问，都会发生 `Virtual Instruction` 陷阱。";
+    expect(validateTranslationStructure(vtvmEn, vtvmZh)).toEqual({ ok: true, errors: [] });
+    expect(
+      validateTranslationStructure(
+        vtvmEn,
+        "置位时，在 VS 模式下执行 sfence.vma、`sinval.vma` 或对 `satp`（实际为 `vsatp`）寄存器进行显式 CSR 访问，都会发生 `Virtual Instruction` 陷阱。",
+      ).errors,
+    ).toEqual(["Missing inline code span: `sfence.vma`"]);
+
+    // 2. fmv.x.w pattern: trailing duplicate backtick (`fs1``) before space
+    const fmvEn =
+      "The `fmv.x.w` instruction moves the single-precision value in floating-point register `fs1`` represented in `IEEE 754-2008` encoding.";
+    const fmvZh =
+      "`fmv.x.w` 指令将浮点寄存器 `fs1` 中以 `IEEE 754-2008` 编码表示的单精度值传送走。";
+    expect(validateTranslationStructure(fmvEn, fmvZh)).toEqual({ ok: true, errors: [] });
+    expect(
+      validateTranslationStructure(
+        fmvEn,
+        "`fmv.x.w` 指令将浮点寄存器 fs1 中以 `IEEE 754-2008` 编码表示的单精度值传送走。",
+      ).errors,
+    ).toEqual(["Missing inline code span: `fs1`"]);
+    expect(
+      validateTranslationStructure(
+        fmvEn,
+        "`fmv.x.w` 指令将浮点寄存器 `fs1` 中以 IEEE 754-2008 编码表示的单精度值传送走。",
+      ).errors,
+    ).toEqual(["Missing inline code span: `IEEE 754-2008`"]);
+
+    // 3. Zbkb pattern: unpaired LaTeX single quotes (`Zbkc' and `Zbkx')
+    const zbkbEn = "The `Zbkb`, `Zbkc' and `Zbkx' extensions are included in their entirety.";
+    const zbkbZh = "完整纳入 `Zbkb`、Zbkc 和 Zbkx 扩展。";
+    expect(validateTranslationStructure(zbkbEn, zbkbZh)).toEqual({ ok: true, errors: [] });
+    expect(
+      validateTranslationStructure(zbkbEn, "完整纳入 Zbkb、Zbkc 和 Zbkx 扩展。").errors,
+    ).toEqual(["Missing inline code span: `Zbkb`"]);
+
+    // 4. Stray backtick followed by punctuation and an AsciiDoc anchor still enforces both anchor and code span
+    const anchoredEn = "When set, a 'Virtual Instruction`, [#norm:vtvm]#executing `sfence.vma`# traps.";
+    const anchoredZhOk = "置位时，[#norm:vtvm]##执行 `sfence.vma`## 会触发陷阱。";
+    expect(validateTranslationStructure(anchoredEn, anchoredZhOk)).toEqual({ ok: true, errors: [] });
+    const anchoredMissing = validateTranslationStructure(anchoredEn, "置位时，执行 sfence.vma 会触发陷阱。");
+    expect(anchoredMissing.ok).toBe(false);
+    expect(anchoredMissing.errors).toContain("Missing inline code span: `sfence.vma`");
+    expect(anchoredMissing.errors).toContain("Missing AsciiDoc anchor: [#norm:vtvm]");
+
+    // 5. Adjacent single-backtick spans (`a``b`) stay separated and valid
+    expect(
+      validateTranslationStructure("Compare `a``b` with `c`.", "比较 `a``b` 与 `c`。"),
+    ).toEqual({ ok: true, errors: [] });
+  });
 });
 
 describe("translateChapterBatch", () => {
@@ -1543,5 +1852,130 @@ describe("translateChapterBatch", () => {
     const emptyBoth = buildSystemPrompt("", "");
     expect(emptyBoth).not.toContain("<rule_file");
     expect(emptyBoth).toMatch(/<\/translation>$/);
+  });
+
+  it("retries intermittent empty responses cleanly without polluting message history or burning validation attempts", async () => {
+    process.env.DEEPSEEK_API_KEY = "test-deepseek-key";
+    let calls = 0;
+    const snapshots: Array<GenerateTranslationCallOptions["messages"]> = [];
+
+    setGenerateObjectForTest(async (opts) => {
+      calls++;
+      snapshots.push(opts.messages.map((m) => ({ ...m })));
+
+      // Calls 1-2: empty response (text: "")
+      if (calls <= 2) {
+        return {
+          text: "",
+          object: { translations: [] },
+          finishReason: "stop",
+        };
+      }
+      // Call 3: non-empty response with structural error (missing `x0`)
+      if (calls === 3) {
+        return {
+          text: `<translation id="${UNIT_A}">\n保留寄存器。\n</translation>`,
+          object: { translations: [{ unit_id: UNIT_A, zh: "保留寄存器。" }] },
+          finishReason: "stop",
+        };
+      }
+      // Call 4: valid translation after validation retry
+      return {
+        text: `<translation id="${UNIT_A}">\n保留 \`x0\`。\n</translation>`,
+        object: { translations: [{ unit_id: UNIT_A, zh: "保留 `x0`。" }] },
+        finishReason: "stop",
+      };
+    });
+
+    const out = await translateChapterBatch({
+      glossaryMarkdown: "- `x0` -> `x0`",
+      chapterTitle: "Empty Retry Clean Context",
+      chapterBlocks: [{ unit_id: UNIT_A, kind: "paragraph", en: "Keep `x0`." }],
+      targets: [{ unit_id: UNIT_A, kind: "paragraph", en: "Keep `x0`." }],
+      provider: "deepseek",
+    });
+
+    expect(calls).toBe(4);
+    expect(snapshots[0]).toHaveLength(1);
+    expect(snapshots[1]).toEqual(snapshots[0]);
+    expect(snapshots[2]).toEqual(snapshots[0]);
+    expect(snapshots[3]).toHaveLength(3);
+    expect(snapshots[3]![1]).toEqual({
+      role: "assistant",
+      content: `<translation id="${UNIT_A}">\n保留寄存器。\n</translation>`,
+    });
+    expect(snapshots[3]![2]!.content).toContain("Missing inline code span: `x0`");
+    expect(out.get(UNIT_A)).toEqual({ zh: "保留 `x0`。", status: "machine" });
+  });
+
+  it("preserves prior validation <error> feedback when an empty response occurs on a retry turn", async () => {
+    process.env.DEEPSEEK_API_KEY = "test-deepseek-key";
+    let calls = 0;
+    const snapshots: Array<GenerateTranslationCallOptions["messages"]> = [];
+
+    setGenerateObjectForTest(async (opts) => {
+      calls++;
+      snapshots.push(opts.messages.map((m) => ({ ...m })));
+
+      if (calls === 1) {
+        return {
+          text: `<translation id="${UNIT_A}">\n缺少代码标记。\n</translation>`,
+          object: { translations: [{ unit_id: UNIT_A, zh: "缺少代码标记。" }] },
+          finishReason: "stop",
+        };
+      }
+      if (calls === 2) {
+        return {
+          text: "   \n",
+          object: { translations: [] },
+          finishReason: "stop",
+        };
+      }
+      return {
+        text: `<translation id="${UNIT_A}">\n保留 \`x0\`。\n</translation>`,
+        object: { translations: [{ unit_id: UNIT_A, zh: "保留 `x0`。" }] },
+        finishReason: "stop",
+      };
+    });
+
+    const out = await translateChapterBatch({
+      glossaryMarkdown: "- `x0` -> `x0`",
+      chapterTitle: "Empty On Retry Turn",
+      chapterBlocks: [{ unit_id: UNIT_A, kind: "paragraph", en: "Keep `x0`." }],
+      targets: [{ unit_id: UNIT_A, kind: "paragraph", en: "Keep `x0`." }],
+      provider: "deepseek",
+    });
+
+    expect(calls).toBe(3);
+    expect(snapshots[1]).toHaveLength(3);
+    expect(snapshots[2]).toEqual(snapshots[1]);
+    expect(out.get(UNIT_A)).toEqual({ zh: "保留 `x0`。", status: "machine" });
+  });
+
+  it("fails cleanly after exhausting empty-response retries and validation attempts", async () => {
+    process.env.DEEPSEEK_API_KEY = "test-deepseek-key";
+    let calls = 0;
+
+    setGenerateObjectForTest(async (opts) => {
+      calls++;
+      expect(opts.messages).toHaveLength(1);
+      return {
+        text: "",
+        object: { translations: [] },
+        finishReason: "stop",
+      };
+    });
+
+    await expect(
+      translateChapterBatch({
+        glossaryMarkdown: "- `x0` -> `x0`",
+        chapterTitle: "Always Empty",
+        chapterBlocks: [{ unit_id: UNIT_A, kind: "paragraph", en: "Keep `x0`." }],
+        targets: [{ unit_id: UNIT_A, kind: "paragraph", en: "Keep `x0`." }],
+        provider: "deepseek",
+      }),
+    ).rejects.toThrow("Empty model response (no text content returned).");
+
+    expect(calls).toBe(5);
   });
 });
