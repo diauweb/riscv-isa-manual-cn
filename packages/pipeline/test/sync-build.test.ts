@@ -63,6 +63,127 @@ afterEach(() => {
 });
 
 describe("sync, validate, and build-site integration", () => {
+  it("checkpoints passed units, repairs only violations, and resumes blocked units without rewriting passed translations", async () => {
+    const upstreamDir = makeTempDir("riscv-review-upstream-");
+    const dataDir = makeTempDir("riscv-review-data-");
+    const passEn = "Software should not set this flag.";
+    const repairEn = "Software should not clear this flag.";
+    const blockedEn = "Software should not update this flag.";
+    const passId = computeUnitId("paragraph", passEn);
+    const repairId = computeUnitId("paragraph", repairEn);
+    const blockedId = computeUnitId("paragraph", blockedEn);
+    initGitRepo(upstreamDir);
+    mkdirSync(join(upstreamDir, "src"), { recursive: true });
+    writeFileSync(
+      join(upstreamDir, "src", "riscv-unprivileged.adoc"),
+      ["= RISC-V Unprivileged", "== Flags", passEn, repairEn, blockedEn].join("\n\n"),
+    );
+    git(["add", "-A"], upstreamDir);
+    git(["commit", "-m", "docs: describe flags"], upstreamDir);
+
+    initGitRepo(dataDir);
+    mkdirSync(join(dataDir, "manifests"), { recursive: true });
+    writeFileSync(join(dataDir, "GLOSSARY.md"), "- flag → 标志位\n");
+    writeFileSync(join(dataDir, "manifests", "index.json"), JSON.stringify({
+      upstream_repo: upstreamDir,
+      baseline_cutoff: "2023-06-01",
+      last_synced_sha: null,
+      known_tags: {},
+      commits: [],
+    }));
+    git(["add", "-A"], dataDir);
+    git(["commit", "-m", "chore: init data"], dataDir);
+
+    const logs: string[] = [];
+    const repairs: string[][] = [];
+    const reviewerCalls: Array<{ model: string; key: string | null; ids: string[] }> = [];
+    let acceptBlocked = false;
+    setGenerateObjectForTest(async ({ prompt }) => {
+      const ids = [...prompt.matchAll(/<unit id="([a-f0-9]{32})"/g)].map((match) => match[1]);
+      const repair = prompt.startsWith("Translate only the following target units again");
+      if (repair) repairs.push(ids);
+      return { object: { translations: ids.map((unit_id) => {
+        if (unit_id === passId) return { unit_id, zh: "软件不宜置位此标志位。" };
+        if (unit_id === repairId) return { unit_id, zh: repair ? "软件不宜清零此标志位。" : "软件不应清零此标志位。" };
+        if (unit_id === blockedId) return { unit_id, zh: acceptBlocked ? "软件不宜更新此标志位。" : "软件不应更新此标志位。" };
+        return { unit_id, zh: "标志位" };
+      }) } };
+    });
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = (async (_input, init) => {
+      const request = JSON.parse(String(init?.body));
+      const { targets } = JSON.parse(request.messages.at(-1).content) as {
+        targets: Array<{ unit_id: string; zh: string }>;
+      };
+      reviewerCalls.push({
+        model: request.model,
+        key: new Headers(init?.headers).get("authorization"),
+        ids: targets.map(({ unit_id }) => unit_id),
+      });
+      return Response.json({
+        id: "review",
+        object: "chat.completion",
+        created: 1,
+        model: request.model,
+        choices: [{
+          index: 0,
+          finish_reason: "stop",
+          message: {
+            role: "assistant",
+            content: JSON.stringify({ reviews: targets.map(({ unit_id, zh }) =>
+              zh.includes("不应")
+                ? {
+                    unit_id,
+                    verdict: "revise",
+                    findings: [{
+                      rule: { file: "STANDARDS.md", id: "gbt11-8" },
+                      en_excerpt: "should not",
+                      zh_excerpt: "不应",
+                      reason: "应使用“不宜”。",
+                    }],
+                  }
+                : { unit_id, verdict: "pass", findings: [] },
+            ) }),
+          },
+        }],
+      });
+    }) as typeof fetch;
+
+    try {
+      const opts = {
+        upstreamUrlOrPath: upstreamDir,
+        dataDir,
+        provider: "openai",
+        model: "translator",
+        review: { model: "reviewer", baseUrl: "https://review.example.test/v1", apiKey: "review-key" },
+        failFast: true,
+        log: (line: string) => { logs.push(line); },
+      };
+      const unit = (id: string) => parseUnitToml(readFileSync(join(dataDir, unitRelPath(id)), "utf8"));
+      const first = await runSync(opts);
+      expect(first.hasRemaining).toBe(true);
+      expect(first.review).toMatchObject({ repaired: 1, blocked: 1, unavailable: 0 });
+      expect(repairs).toEqual([[repairId, blockedId]]);
+      expect(unit(passId)).toMatchObject({ zh: "软件不宜置位此标志位。", status: "machine" });
+      expect(unit(repairId)).toMatchObject({ zh: "软件不宜清零此标志位。", status: "machine" });
+      expect(unit(blockedId)).toMatchObject({ zh: "", status: "untranslated" });
+      expect(logs.join("\n")).toContain("gbt11-8");
+      expect(git(["log", "-1", "--pretty=%s"], dataDir)).toContain("[skip ci]");
+      expect((await validateDataRepo(dataDir)).ok).toBe(true);
+
+      acceptBlocked = true;
+      const callsBeforeResume = reviewerCalls.length;
+      const resumed = await runSync(opts);
+      expect(resumed).toMatchObject({ translatedUnits: 1, hasRemaining: false, review: { passed: 1, blocked: 0 } });
+      expect(reviewerCalls.slice(callsBeforeResume).flatMap(({ ids }) => ids)).toEqual([blockedId]);
+      expect(reviewerCalls.every(({ model, key }) => model === "reviewer" && key === "Bearer review-key")).toBe(true);
+      expect(unit(blockedId)).toMatchObject({ zh: "软件不宜更新此标志位。", status: "machine" });
+      expect(git(["log", "-1", "--pretty=%s"], dataDir)).not.toContain("[skip ci]");
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
   it("syncs multi-commit upstream repo, handles incremental review status, validates, and builds site artifacts", async () => {
     const upstreamDir = makeTempDir("riscv-upstream-fixture-");
     const dataDir = makeTempDir("riscv-data-fixture-");
@@ -439,11 +560,20 @@ describe("sync, validate, and build-site integration", () => {
     Bun.spawnSync(["cp", "-r", dataDir, relDataDir]);
 
     const cliPath = join(import.meta.dir, "..", "src", "cli.ts");
+    // A local Git upstream still selects live tool sources by default. Keep
+    // this CLI path/checkpoint test independent of downloads and shared caches.
+    const cliEnv = {
+      ...process.env,
+      INIT_CWD: parentWorkDir,
+      WORK_DIR: join(parentWorkDir, "work"),
+      UDB_SOURCE: "fixture",
+      DEBUG_SPEC_SOURCE: "fixture",
+    };
     const syncCli = Bun.spawnSync(
       ["bun", "run", cliPath, "sync", "--upstream", upstreamDir, "--data", "data-copy", "--provider", "mock"],
       {
         cwd: join(import.meta.dir, ".."),
-        env: { ...process.env, INIT_CWD: parentWorkDir, GITHUB_OUTPUT: ghOutFile },
+        env: { ...cliEnv, GITHUB_OUTPUT: ghOutFile },
         stdout: "pipe",
         stderr: "pipe",
       },
@@ -453,7 +583,7 @@ describe("sync, validate, and build-site integration", () => {
 
     const valCli = Bun.spawnSync(["bun", "run", cliPath, "validate-data", "--data", "data-copy"], {
       cwd: join(import.meta.dir, ".."),
-      env: { ...process.env, INIT_CWD: parentWorkDir },
+      env: cliEnv,
       stdout: "pipe",
       stderr: "pipe",
     });
@@ -474,14 +604,16 @@ describe("sync, validate, and build-site integration", () => {
       ],
       {
         cwd: join(import.meta.dir, ".."),
-        env: { ...process.env, INIT_CWD: parentWorkDir },
+        env: cliEnv,
         stdout: "pipe",
         stderr: "pipe",
       },
     );
     expect(buildCli.exitCode).toBe(0);
     expect(existsSync(join(parentWorkDir, relOutDir, "index.json"))).toBe(true);
-  });
+    const catalog = JSON.parse(readFileSync(join(parentWorkDir, relOutDir, "tools", "catalog.json"), "utf8"));
+    expect(catalog.meta.source_mode).toBe("fixture");
+  }, 15_000);
 
   it("preserves prev_unit_id on units modified in earlier commits when HEAD is a subsequent commit", async () => {
     const upstreamDir = makeTempDir("riscv-upstream-3commit-");
@@ -1534,6 +1666,79 @@ describe("sync, validate, and build-site integration", () => {
     expect((await validateDataRepo(dataDir)).ok).toBe(true);
   });
 
+  it("shares slots between groups of one chapter and resumes without translating context", async () => {
+    const upstreamDir = makeTempDir("riscv-groups-up-");
+    const dataDir = makeTempDir("riscv-groups-data-");
+    initGitRepo(upstreamDir);
+    mkdirSync(join(upstreamDir, "src"));
+    const sections = Array.from({ length: 6 }, (_, i) =>
+      [`=== Section ${i}`, `Paragraph ${i}. ${"Vector mask. ".repeat(25)}`].join("\n\n"));
+    writeFileSync(join(upstreamDir, "src", "riscv-unprivileged.adoc"),
+      ["= Volume", "== Vector", ...sections].join("\n\n"));
+    git(["add", "-A"], upstreamDir);
+    git(["commit", "-m", "docs: add vector sections"], upstreamDir);
+    mkdirSync(join(dataDir, "manifests"));
+    writeFileSync(join(dataDir, "GLOSSARY.md"), "- mask → 掩码");
+    writeFileSync(join(dataDir, "manifests", "index.json"), JSON.stringify({
+      upstream_repo: upstreamDir, baseline_cutoff: "2023-06-01",
+      last_synced_sha: null, known_tags: {}, commits: [],
+    }));
+
+    let active = 0;
+    let peak = 0;
+    const prompts: string[] = [];
+    const seen: string[] = [];
+    const logs: string[] = [];
+    let failures = 0;
+    setGenerateObjectForTest(async ({ prompt, system, onStreamChunk }) => {
+      expect(system).toContain("mask → 掩码");
+      prompts.push(prompt);
+      const ids = [...prompt.matchAll(/<unit id="([a-f0-9]{32})"/g)].map((m) => m[1]);
+      peak = Math.max(peak, ++active);
+      await Bun.sleep(5);
+      active--;
+      if (failures > 0) {
+        failures--;
+        throw new Error("simulated group failure");
+      }
+      seen.push(...ids);
+      onStreamChunk?.("译", 1);
+      return {
+        object: { translations: ids.map((unit_id) => ({ unit_id, zh: "译文" })) },
+        usage: { promptTokens: 200, completionTokens: 100, totalTokens: 300, cachedInputTokens: 50 },
+      };
+    });
+    const opts = {
+      upstreamUrlOrPath: upstreamDir, dataDir, provider: "google", llmConcurrency: 2,
+      maxOutputTokens: 260, failFast: false, commitChanges: false,
+      log: (line: string) => logs.push(line),
+    };
+    const oldCi = process.env.CI;
+    try {
+      process.env.CI = "true";
+      const first = await runSync({ ...opts, maxBatches: 2 });
+      expect(first.hasRemaining).toBe(true);
+      expect(first.translatedUnits).toBe(seen.length);
+      expect(peak).toBe(2);
+      expect(prompts).toHaveLength(2);
+      expect(prompts.every((p) => p.includes("Vector") && !p.includes("<target_ids>"))).toBe(true);
+      expect(logs.join("\n")).toMatch(/Vector \[\d+\/\d+\].*first-token=\d+ms, cached-input=50/);
+      failures = 2;
+      const partial = await runSync(opts);
+      expect(partial.failedPages).toBe(1);
+      expect(partial.hasRemaining).toBe(true);
+      const resumed = await runSync(opts);
+      expect(resumed.hasRemaining).toBe(false);
+      expect(peak).toBe(2);
+      expect(seen).toHaveLength(14);
+      expect(new Set(seen).size).toBe(seen.length);
+      expect((await validateDataRepo(dataDir)).ok).toBe(true);
+    } finally {
+      if (oldCi === undefined) delete process.env.CI;
+      else process.env.CI = oldCi;
+    }
+  });
+
   it("enforces maxBatches budget under parallel llmConcurrency and resumes remaining chapters cleanly", async () => {
     const upstreamDir = makeTempDir("riscv-upstream-parallel-budget-");
     const dataDir = makeTempDir("riscv-data-parallel-budget-");
@@ -2424,6 +2629,24 @@ describe("sync, validate, and build-site integration", () => {
     expect(invalidHeadingQuotes.ok).toBe(false);
     expect(invalidHeadingQuotes.errors.some((e) => e.includes("Chinese book-title quotes"))).toBe(true);
     writeFileSync(headingPath, originalHeadingRaw, "utf8");
+
+    const paraPath = join(dataDir, unitRelPath(computeUnitId("paragraph", "Register `x0` is hardwired to zero.")));
+    const originalParaRaw = readFileSync(paraPath, "utf8");
+    const parsedPara = parseUnitToml(originalParaRaw);
+    expect(parsedPara.translatable).toBe(true);
+    if (parsedPara.translatable) {
+      writeFileSync(
+        paraPath,
+        serializeUnitToml({ ...parsedPara, zh: "寄存器 x0 硬连线为零。{#gbt11-8}" }),
+        "utf8",
+      );
+    }
+    const invalidParaStructure = await validateDataRepo(dataDir);
+    expect(invalidParaStructure.ok).toBe(false);
+    expect(invalidParaStructure.errors.some((e) => e.includes("Missing inline code span: `x0`"))).toBe(true);
+    expect(invalidParaStructure.errors.some((e) => e.includes("[#standards-id]"))).toBe(true);
+    writeFileSync(paraPath, originalParaRaw, "utf8");
+    expect((await validateDataRepo(dataDir)).ok).toBe(true);
 
     rmSync(join(dataDir, "GLOSSARY.md"));
     const invalidMissing = await validateDataRepo(dataDir);

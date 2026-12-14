@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { afterEach, describe, expect, it } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -11,6 +11,7 @@ import {
   ToolsCsrsSchema,
   ToolsInstDetailsSchema,
   ToolsNormativeSchema,
+  UnitMetaShardSchema,
   type AnchorTarget,
   type UnitToml,
 } from "@riscv-cn/schema";
@@ -27,10 +28,15 @@ import {
 import { createFixtureUpstream } from "../src/dev/fixture.ts";
 import { runGitOrThrow } from "../src/git.ts";
 import { runBuildSiteStep, runSyncStep, runWorkspace } from "../src/jobs/index.ts";
-import { renderAdocFragment } from "../src/parser/index.ts";
+import { computeUnitId, renderAdocFragment } from "../src/parser/index.ts";
+import { planChapterGroups } from "../src/sync/groups.ts";
+import { runSync } from "../src/sync/index.ts";
 import {
   UDB_RELEASES_API_URL,
+  buildFixtureDebugRegisters,
+  buildFixtureUdbSpec,
   buildToolsData,
+  buildToolsTranslationPlan,
   combineRequirements,
   compileBitPattern,
   createAnchorMatcher,
@@ -40,12 +46,20 @@ import {
   extractNormativeRules,
   extractRequirementExts,
   extractSingleXlen,
+  loadToolsSnapshotFromDataDir,
+  lookupToolsTranslation,
+  normalizeToolsText,
+  normalizeUdbAdoc,
   parseDebugRegistersXml,
   parseUdbRequirement,
   parseUdbResolvedSpec,
   resolveDebugSpecSource,
+  resolveToolsUnitRef,
   resolveUdbSource,
+  serializeCanonicalToolsJson,
+  sha256HexString,
   syncToolsDataRepo,
+  translateRequirementExpr,
 } from "../src/tools/index.ts";
 import { validateDataRepo } from "../src/validate/index.ts";
 import { ensureData } from "../src/workspace/index.ts";
@@ -496,6 +510,11 @@ describe("createAnchorMatcher", () => {
       pmpaddr: mk("priv", "machine", "pmpaddr"),
       "csr-dcsr": mk("debug", "core", "csr-dcsr"),
       "dm-data0": mk("debug", "dm", "dm-data0"),
+      "chap:debug": mk("debug", "chap:debug", "chap:debug"),
+      "frm-csr": mk("unpriv", "zf", "frm-csr"),
+      "vstart-reg": mk("unpriv", "zv", "vstart-reg"),
+      _fflags: mk("unpriv", "zf", "_fflags"),
+      "norm:fcsr_op": mk("unpriv", "zf", "norm:fcsr_op"),
       _rva23u64_profile: mk("profiles", "rva23", "_rva23u64_profile"),
     };
 
@@ -505,10 +524,375 @@ describe("createAnchorMatcher", () => {
     expect(matcher.matchInstruction("sh1add", ["Zba"])?.anchor_id).toBe("ext:zba");
     expect(matcher.matchCsr("mstatus", "csr")?.anchor_id).toBe("sec:mstatus");
     expect(matcher.matchCsr("pmpaddr12", "csr")?.anchor_id).toBe("pmpaddr");
+    expect(matcher.matchCsr("frm", "csr", ["Zicsr", "F"])?.anchor_id).toBe("frm-csr");
+    expect(matcher.matchCsr("vstart", "csr")?.anchor_id).toBe("vstart-reg");
+    expect(matcher.matchCsr("fflags", "csr")?.anchor_id).toBe("_fflags");
+    expect(matcher.matchCsr("fcsr", "csr")?.anchor_id).toBe("norm:fcsr_op");
+    expect(matcher.matchCsr("customzba", "csr", ["Zba"])?.anchor_id).toBe("ext:zba");
     expect(matcher.matchCsr("dcsr", "debug_core")?.anchor_id).toBe("csr-dcsr");
+    expect(matcher.matchCsr("tselect", "debug_core")?.anchor_id).toBe("chap:debug");
     expect(matcher.matchCsr("data7", "debug_dm")?.anchor_id).toBe("dm-data0");
+    expect(matcher.matchCsr("sbcs", "debug_dm")?.anchor_id).toBe("chap:debug");
     expect(matcher.matchExtension("Zba")?.anchor_id).toBe("ext:zba");
     expect(matcher.matchProfile("RVA23U64")?.anchor_id).toBe("_rva23u64_profile");
+  });
+});
+
+describe("UDB AsciiDoc !=== normalization and snapshot-aware anchors", () => {
+  it("renders frm !=== table with mixed !/| header cells, caption without Table 1., and KaTeX math", async () => {
+    const frmRaw = [
+      "Rounding modes are encoded as follows:",
+      "",
+      "[[rm]]",
+      ".Rounding mode encoding.",
+      '[%autowidth,float="center",align="center",cols="^,^,<",options="header"]',
+      "!===",
+      "!Rounding Mode |Mnemonic |Meaning",
+      "!000 !RNE !Round to Nearest, ties to Even",
+      "!010 !RDN !Round Down (towards latexmath:[$-\\infty$])",
+      "!011 !RUP !Round Up (towards latexmath:[$+\\infty$])",
+      "!101 ! !_Reserved for future use._",
+      "!===",
+    ].join("\n");
+
+    const html = renderAdocFragment(normalizeUdbAdoc(frmRaw), "paragraph");
+    expect(html).toContain("<table");
+    expect(html).toContain("Rounding mode encoding.");
+    expect(html).not.toContain("Table 1.");
+    expect(html).toContain("katex");
+    expect(html).toContain("−");
+    expect(html).toContain("∞");
+    expect(html).toContain("<em>Reserved for future use.</em>");
+    expect(html).not.toContain("! ===");
+    expect(html).not.toContain("!===");
+    expect(html).not.toContain("latexmath:");
+
+    // Also verify buildToolsData preserves raw upstream description while compiling description_html
+    const udbDir = makeTempDir("udb-frm-");
+    mkdirSync(join(udbDir, "csr"), { recursive: true });
+    writeFileSync(
+      join(udbDir, "csr", "frm.yaml"),
+      [
+        "kind: csr",
+        "name: frm",
+        "long_name: Floating-Point Dynamic Rounding Mode",
+        "address: 2",
+        "priv_mode: U",
+        "length: 32",
+        "definedBy:",
+        "  extension:",
+        "    name: F",
+        "description: Floating-point dynamic rounding mode register.",
+        "fields:",
+        "  ROUNDINGMODE:",
+        '    location: "2-0"',
+        "    type: RW",
+        `    description: ${JSON.stringify(frmRaw)}`,
+      ].join("\n"),
+      "utf8",
+    );
+    const outDir = makeTempDir("udb-frm-out-");
+    await buildToolsData({
+      outDir,
+      udbSource: udbDir,
+      anchors: {
+        "frm-csr": {
+          volume_id: "unpriv",
+          chapter_id: "zf",
+          anchor_id: "frm-csr",
+          snapshot_ref: "3142f66f",
+        },
+      },
+      defaultSnap: null,
+      unitMap: new Map(),
+      getRenderedHtml: (t, k) => renderAdocFragment(t, k),
+    });
+
+    const builtCatalog = ToolsCatalogSchema.parse(
+      JSON.parse(readFileSync(join(outDir, "tools", "catalog.json"), "utf8")),
+    );
+    const builtCsrs = ToolsCsrsSchema.parse(
+      JSON.parse(readFileSync(join(outDir, "tools", "csrs.json"), "utf8")),
+    );
+    const frmCat = builtCatalog.csrs.find((c) => c.name === "frm")!;
+    expect(frmCat.manual_anchor).toEqual({
+      volume_id: "unpriv",
+      chapter_id: "zf",
+      anchor_id: "frm-csr",
+      snapshot_ref: "3142f66f",
+    });
+    const rmField = builtCsrs.csrs.frm.fields.find((f) => f.name === "ROUNDINGMODE")!;
+    expect(rmField.description).toContain("!===");
+    expect(rmField.description_html).toContain("<table");
+    expect(rmField.description_html).not.toContain("Table 1.");
+    expect(rmField.description_html).not.toContain("!===");
+    // Plain single-sentence CSR description without markup omits redundant description_html
+    expect(builtCsrs.csrs.frm.description_html).toBeUndefined();
+  });
+
+  it("renders cycle separator=\"!\" table with .2+h! rowspans, 4+^.>h! colspans, .rotate spans, backticks, and unclosed EOF !===", () => {
+    const cycleRaw = [
+      "Alias for M-mode CSR `mcycle`.",
+      "",
+      '[%autowidth,cols="1,1,1,1,1,1,1",separator="!"]',
+      "!===",
+      ".2+h![.rotate]#`mcounteren.CY`# .2+h! [.rotate]#`scounteren.CY`# .2+h! [.rotate]#`hcounteren.CY`#",
+      "4+^.>h! `cycle` behavior",
+      ".^h! S-mode .^h! U-mode .^h! VS-mode .^h! VU-mode",
+      "",
+      "! 0 ! - ! - ! `IllegalInstruction` ! `IllegalInstruction` ! `IllegalInstruction` ! `IllegalInstruction`",
+      "! 1 ! 1 ! 1 ! read-only ! read-only ! read-only ! read-only",
+    ].join("\n");
+
+    const normalized = normalizeUdbAdoc(cycleRaw);
+    expect(normalized).not.toContain('separator="!"');
+    expect(normalized).toContain(".2+h|[.rotate]#`mcounteren.CY`#");
+    expect(normalized).toContain("4+^.>h| `cycle` behavior");
+
+    const html = renderAdocFragment(normalized, "paragraph");
+    expect(html).toContain('rowspan="2"');
+    expect(html).toContain('colspan="4"');
+    expect(html).toContain('<span class="rotate"><code>mcounteren.CY</code></span>');
+    expect(html).not.toContain("!===");
+    expect(html).not.toContain("|===");
+  });
+
+  it("preserves !=== nested inside outer |=== in ext:C and demotes = Overview level-0 headings", () => {
+    const extCRaw = [
+      "The `C` extension reduces static and dynamic code size.",
+      "",
+      "= Overview",
+      "",
+      "RVC uses a simple compression scheme.",
+      "",
+      '[float="center",align="center",cols="1a, 2a",frame="none",grid="none"]',
+      "|===",
+      "|",
+      '[%autowidth,cols="^,^",options="noheader"]',
+      "!===",
+      "!Format ! Meaning",
+      "!CR ! Register",
+      "!CI ! Immediate",
+      "!===",
+      "|",
+      '[cols="1,1,1",options="noheader"]',
+      "!===",
+      "^!funct3 ^!imm ^!op",
+      "!===",
+      "|===",
+    ].join("\n");
+
+    const normalized = normalizeUdbAdoc(extCRaw);
+    expect(normalized).toContain("=== Overview");
+    expect(normalized).toContain("!Format ! Meaning");
+
+    const html = renderAdocFragment(normalized, "paragraph");
+    expect(html).toContain("<h3");
+    expect(html).toContain("Overview");
+    expect((html.match(/<table\b/g) ?? []).length).toBe(3);
+    expect(html).not.toContain("!===");
+    expect(html).not.toContain("|===");
+  });
+
+  it("records newest non-default snapshot_ref in anchors.json and persists inline extra_anchors into ChapterStructure", async () => {
+    const dataDir = makeTempDir("snap-anchors-data-");
+    const outDir = makeTempDir("snap-anchors-out-");
+    for (const sub of ["manifests/snapshots", "manifests/chapters", "units/11", "units/22", "units/33"]) {
+      mkdirSync(join(dataDir, sub), { recursive: true });
+    }
+
+    const uDefault = "11111111111111111111111111111111";
+    const uOldDraft = "22222222222222222222222222222222";
+    const uNewDraft = "33333333333333333333333333333333";
+
+    writeFileSync(
+      join(dataDir, "units", "11", `${uDefault}.toml`),
+      [
+        `unit_id = "${uDefault}"`,
+        'kind = "paragraph"',
+        "translatable = true",
+        'status = "approved"',
+        'en = "[[insns-addi]] Add immediate."',
+        'zh = "立即数加法。"',
+      ].join("\n"),
+      "utf8",
+    );
+    writeFileSync(
+      join(dataDir, "units", "22", `${uOldDraft}.toml`),
+      [
+        `unit_id = "${uOldDraft}"`,
+        'kind = "paragraph"',
+        "translatable = true",
+        'status = "untranslated"',
+        'en = "[[frm-csr]] Old 2024 frm location."',
+        'zh = ""',
+      ].join("\n"),
+      "utf8",
+    );
+    writeFileSync(
+      join(dataDir, "units", "33", `${uNewDraft}.toml`),
+      [
+        `unit_id = "${uNewDraft}"`,
+        'kind = "paragraph"',
+        "translatable = true",
+        'status = "approved"',
+        'en = "[[frm-csr]] New 2026 frm CSR definition."',
+        'zh = "新的 frm CSR 定义（译文中不含内联锚点）。"',
+      ].join("\n"),
+      "utf8",
+    );
+
+    const chapOldHash = "aaaaaaaaaaaaaaaa";
+    const chapDefHash = "bbbbbbbbbbbbbbbb";
+    const chapNewHash = "cccccccccccccccc";
+
+    writeFileSync(
+      join(dataDir, "manifests", "chapters", `${chapOldHash}.json`),
+      JSON.stringify({
+        chap_hash: chapOldHash,
+        id: "old-float",
+        sectname: "chapter",
+        sectnum: "11",
+        title_en: "Old Float",
+        source_path: "src/old-float.adoc",
+        sections: [{ id: "sec-old-f", level: 1, sectnum: "11", title: "Old Float", blocks: [uOldDraft] }],
+      }),
+      "utf8",
+    );
+    writeFileSync(
+      join(dataDir, "manifests", "chapters", `${chapDefHash}.json`),
+      JSON.stringify({
+        chap_hash: chapDefHash,
+        id: "rv32",
+        sectname: "chapter",
+        sectnum: "2",
+        title_en: "RV32I",
+        source_path: "src/rv32.adoc",
+        sections: [{ id: "sec-rv32", level: 1, sectnum: "2", title: "RV32I", blocks: [uDefault] }],
+      }),
+      "utf8",
+    );
+    writeFileSync(
+      join(dataDir, "manifests", "chapters", `${chapNewHash}.json`),
+      JSON.stringify({
+        chap_hash: chapNewHash,
+        id: "zf",
+        sectname: "chapter",
+        sectnum: "20",
+        title_en: "F Extension",
+        source_path: "src/zf.adoc",
+        sections: [{ id: "sec:fcsr", heading_extra_anchors: ["csr-dcsr"], level: 1, sectnum: "20", title: "F Extension", blocks: [uNewDraft] }],
+      }),
+      "utf8",
+    );
+
+    const shaOld = "1000000000000000000000000000000000000000";
+    const shaDef = "2000000000000000000000000000000000000000";
+    const shaNew = "3142f66f00000000000000000000000000000000";
+    const emptyDiff = { added: 0, modified: 0, moved: 0, deleted: 0, touched_chapters: [] };
+
+    writeFileSync(
+      join(dataDir, "manifests", "snapshots", `${shaOld}.json`),
+      JSON.stringify({
+        sha: shaOld,
+        parent_sha: null,
+        is_baseline: true,
+        date: "2024-01-01T00:00:00Z",
+        title: "old",
+        ratified_tag: null,
+        draft_tags: [],
+        diff: emptyDiff,
+        changes: [],
+        deleted_blocks: [],
+        volumes: [{ id: "unpriv", title_en: "Unpriv", entry_file: "src/unpriv.adoc", chapters: [{ id: "old-float", chap_hash: chapOldHash }] }],
+      }),
+      "utf8",
+    );
+    writeFileSync(
+      join(dataDir, "manifests", "snapshots", `${shaDef}.json`),
+      JSON.stringify({
+        sha: shaDef,
+        parent_sha: shaOld,
+        is_baseline: false,
+        date: "2026-01-20T00:00:00Z",
+        title: "ratified",
+        ratified_tag: "20260120",
+        draft_tags: [],
+        diff: emptyDiff,
+        changes: [],
+        deleted_blocks: [],
+        volumes: [{ id: "unpriv", title_en: "Unpriv", entry_file: "src/unpriv.adoc", chapters: [{ id: "rv32", chap_hash: chapDefHash }] }],
+      }),
+      "utf8",
+    );
+    writeFileSync(
+      join(dataDir, "manifests", "snapshots", `${shaNew}.json`),
+      JSON.stringify({
+        sha: shaNew,
+        parent_sha: shaDef,
+        is_baseline: false,
+        date: "2026-06-01T00:00:00Z",
+        title: "new draft",
+        ratified_tag: null,
+        draft_tags: [],
+        diff: emptyDiff,
+        changes: [],
+        deleted_blocks: [],
+        volumes: [{ id: "unpriv", title_en: "Unpriv", entry_file: "src/unpriv.adoc", chapters: [{ id: "zf", chap_hash: chapNewHash }] }],
+      }),
+      "utf8",
+    );
+    writeFileSync(
+      join(dataDir, "manifests", "index.json"),
+      JSON.stringify({
+        upstream_repo: "fixture",
+        baseline_cutoff: "2024-01-01",
+        last_synced_sha: shaNew,
+        known_tags: { "20260120": shaDef },
+        commits: [
+          { sha: shaOld, parent_sha: null, is_baseline: true, date: "2024-01-01T00:00:00Z", title: "old", ratified_tag: null, draft_tags: [], diff: emptyDiff },
+          { sha: shaDef, parent_sha: shaOld, is_baseline: false, date: "2026-01-20T00:00:00Z", title: "ratified", ratified_tag: "20260120", draft_tags: [], diff: emptyDiff },
+          { sha: shaNew, parent_sha: shaDef, is_baseline: false, date: "2026-06-01T00:00:00Z", title: "new draft", ratified_tag: null, draft_tags: [], diff: emptyDiff },
+        ],
+      }),
+      "utf8",
+    );
+
+    await buildSiteData({ dataDir, outDir, jobs: 1 });
+
+    const anchorsJson = JSON.parse(readFileSync(join(outDir, "anchors.json"), "utf8"));
+    expect(anchorsJson.anchors["insns-addi"]).toEqual({
+      volume_id: "unpriv",
+      chapter_id: "rv32",
+      section_id: "sec-rv32",
+      anchor_id: "insns-addi",
+    });
+    expect(anchorsJson.anchors["frm-csr"]).toEqual({
+      volume_id: "unpriv",
+      chapter_id: "zf",
+      section_id: "sec:fcsr",
+      anchor_id: "frm-csr",
+      snapshot_ref: "3142f66f",
+    });
+
+    const builtToolsCatalog = JSON.parse(readFileSync(join(outDir, "tools", "catalog.json"), "utf8"));
+    expect(builtToolsCatalog.csrs.find((c: { name: string }) => c.name === "dcsr")?.manual_anchor).toEqual({
+      volume_id: "unpriv",
+      chapter_id: "zf",
+      section_id: "sec:fcsr",
+      anchor_id: "sec:fcsr",
+      snapshot_ref: "3142f66f",
+    });
+
+    const siteIdx = JSON.parse(readFileSync(join(outDir, "index.json"), "utf8"));
+    const draftSnap = siteIdx.snapshots.find((s: { sha: string }) => s.sha === shaNew);
+    const draftTree = JSON.parse(readFileSync(join(outDir, "trees", `${draftSnap.tree_hash}.json`), "utf8"));
+    const zfEntry = draftTree.volumes[0].chapters[0];
+    const zfStruct = JSON.parse(readFileSync(join(outDir, "chapters", `${zfEntry.struct_hash}.json`), "utf8"));
+    expect(zfStruct.sections[0].blocks[0]).toEqual({
+      unit_id: uNewDraft,
+      extra_anchors: ["frm-csr"],
+    });
   });
 });
 
@@ -913,7 +1297,25 @@ function createTestUdbTarball(options: { reorderKeys?: boolean; extraComment?: s
       "name: I",
       "long_name: Base Integer Instruction Set",
       "type: unprivileged",
-      "description: Base integer ISA.",
+      "description: |",
+      "  Base integer ISA. See <<modes>>.",
+      "",
+      "  [NOTE]",
+      "  ====",
+      "  A note about `misa`.",
+      "  ====",
+      "",
+      "  = Privilege Modes",
+      "",
+      "  <<<",
+      "",
+      "  [[modes]]",
+      "  .Modes",
+      "  [cols=\"~,~\"]",
+      "  |===",
+      "  |Mode |Name",
+      "  |U |User",
+      "  |===",
       "versions:",
       '  - version: "2.1"',
       "    state: ratified",
@@ -1357,6 +1759,13 @@ describe("Data-repo tools sync, conditional ETag/digest fast-skip, validation, a
     );
     expect(builtCatalog.meta.source_mode).toBe("live");
     expect(builtCatalog.meta.udb_ref).toBe("v0.2.0-rc1");
+    const base = builtCatalog.extensions.find((e) => e.name === "I")!;
+    expect(base.description).toContain("|===");
+    expect(base.description_html).toContain('href="#modes"');
+    expect(base.description_html).toContain('class="admonitionblock note"');
+    expect(base.description_html).toContain("<code>misa</code>");
+    expect(base.description_html).toContain("<table id=\"modes\"");
+    expect(base.description_html).not.toContain("&lt;&lt;&lt;");
     expect(builtCatalog.instructions[0].manual_anchor?.anchor_id).toBe("insns-addi");
     expect(builtCatalog.csrs.find((c) => c.name === "mstatus")?.manual_anchor?.anchor_id).toBe(
       "sec:mstatus",
@@ -1381,4 +1790,400 @@ describe("Data-repo tools sync, conditional ETag/digest fast-skip, validation, a
     expect(fallbackBuildRes.sourceMode).toBe("fixture");
     expect(fallbackBuildRes.instructions).toBeGreaterThanOrEqual(25);
   });
+
+  it("extracts UDB/Debug units, deduplicates strings, preserves Liquid/AsciiDoc headers, and skips untranslated units cleanly", () => {
+    const udbTextWithAttrs = [
+      '[when="xlen() == 64"]',
+      "{%- if ext?(:S) -%}",
+      "Supports supervisor mode.",
+      "{%- endif -%}",
+      "",
+      "[separator=\"!\"]",
+      "!===",
+      "!Bit !Meaning",
+      "!0 !Enable",
+      "!===\r\n  ",
+    ].join("\r\n");
+
+    const normalized = normalizeToolsText(udbTextWithAttrs, "paragraph");
+    expect(normalized).not.toContain("\r");
+    expect(normalized.startsWith('[when="xlen() == 64"]')).toBe(true);
+    expect(normalized).toContain("{%- if ext?(:S) -%}");
+    expect(normalized.endsWith("!===")).toBe(true);
+
+    expect(resolveToolsUnitRef("TODO", "heading")).toBeNull();
+    expect(resolveToolsUnitRef("add", "heading", "add")).toBeNull();
+    expect(resolveToolsUnitRef("Add immediate", "heading", "addi")).toMatchObject({
+      kind: "heading",
+      en: "Add immediate",
+      translatable: true,
+    });
+
+    const fixtureUdb = buildFixtureUdbSpec();
+    const fixtureDebug = buildFixtureDebugRegisters();
+    const firstInst = fixtureUdb.instructions[0];
+    const sharedDesc = "Shared description across two entities.";
+    const sampleUdb = {
+      instructions: [firstInst],
+      instDetails: {
+        [firstInst.id]: {
+          ...fixtureUdb.instDetails[firstInst.id],
+          description: sharedDesc,
+        },
+      },
+      csrs: fixtureUdb.csrs.slice(0, 1),
+      csrDetails: {},
+      extensions: [
+        {
+          ...fixtureUdb.extensions[0],
+          description: sharedDesc,
+          requirements: {
+            kind: "idl" as const,
+            expr: "MXLEN == 64",
+            reason: "Requires 64-bit MXLEN.",
+          },
+        },
+      ],
+      profiles: fixtureUdb.profiles.slice(0, 1),
+      trapCauses: [],
+      params: [
+        {
+          name: "TEST_PARAM",
+          long_name: "Test Parameter",
+          description: udbTextWithAttrs,
+          exts: ["I"],
+          schema_type: "boolean",
+          schema_summary: "boolean",
+        },
+      ],
+    };
+
+    const plan = buildToolsTranslationPlan(sampleUdb, {
+      csrs: fixtureDebug.csrs.slice(0, 1),
+      csrDetails: { [fixtureDebug.csrs[0].id]: fixtureDebug.csrDetails[fixtureDebug.csrs[0].id] },
+    });
+
+    const sharedId = computeUnitId("paragraph", sharedDesc);
+    const paramId = computeUnitId("paragraph", normalized);
+    const reasonId = computeUnitId("paragraph", "Requires 64-bit MXLEN.");
+    expect(plan.units.get(sharedId)?.kind).toBe("paragraph");
+    expect(plan.units.get(paramId)?.en).toBe(normalized);
+    expect(plan.originHints.get(sharedId)?.startsWith("udb:")).toBe(true);
+    expect(plan.chapters.some((c) => c.id.startsWith("debug-"))).toBe(true);
+
+    const unitMap = new Map<string, UnitToml>([
+      [
+        sharedId,
+        {
+          unit_id: sharedId,
+          kind: "paragraph",
+          translatable: true,
+          status: "machine",
+          en: sharedDesc,
+          zh: "两个实体共享的描述。",
+        },
+      ],
+      [
+        reasonId,
+        {
+          unit_id: reasonId,
+          kind: "paragraph",
+          translatable: true,
+          status: "untranslated",
+          en: "Requires 64-bit MXLEN.",
+          zh: "",
+        },
+      ],
+    ]);
+    expect(lookupToolsTranslation(unitMap, sharedDesc, "paragraph")).toBe("两个实体共享的描述。");
+    expect(lookupToolsTranslation(unitMap, "Requires 64-bit MXLEN.", "paragraph")).toBeUndefined();
+
+    expect(
+      translateRequirementExpr(
+        { kind: "idl", expr: "MXLEN == 64", reason: "Requires 64-bit MXLEN." },
+        unitMap,
+      ),
+    ).toEqual({ kind: "idl", expr: "MXLEN == 64", reason: "Requires 64-bit MXLEN." });
+
+    unitMap.set(reasonId, {
+      unit_id: reasonId,
+      kind: "paragraph",
+      translatable: true,
+      status: "approved",
+      en: "Requires 64-bit MXLEN.",
+      zh: "需要 64 位 MXLEN。",
+    });
+    expect(
+      translateRequirementExpr(
+        { kind: "idl", expr: "MXLEN == 64", reason: "Requires 64-bit MXLEN." },
+        unitMap,
+      ),
+    ).toEqual({
+      kind: "idl",
+      expr: "MXLEN == 64",
+      reason: "Requires 64-bit MXLEN.",
+      reason_zh: "需要 64 位 MXLEN。",
+    });
+  });
+
+  it("keeps extensions unmerged, caps each virtual chapter <= 24 units, preserves parent headings, and avoids planChapterGroups re-slicing", () => {
+    const baseUdb = buildFixtureUdbSpec();
+    const baseDebug = buildFixtureDebugRegisters();
+
+    const synthInsts = Array.from({ length: 30 }, (_, i) => ({
+      ...baseUdb.instructions[0],
+      id: `extbig_i${i}`,
+      name: `extbig.i${i}`,
+      long_name: `Big Extension Instruction ${i}`,
+      exts: ["ExtBig"],
+    }));
+    const synthInstDetails: typeof baseUdb.instDetails = {};
+    for (let i = 0; i < 30; i++) {
+      synthInstDetails[`extbig_i${i}`] = {
+        id: `extbig_i${i}`,
+        name: `extbig.i${i}`,
+        variables: [],
+        description: `Executes synthetic operation number ${i} in ExtBig.`,
+      };
+    }
+
+    const hugeCsrFields = Array.from({ length: 20 }, (_, i) => ({
+      name: `BIT${i}`,
+      long_name: `Control Bit ${i}`,
+      location_rv32: String(i),
+      location_rv64: String(i),
+      type: "RW",
+      description: `Controls feature flag ${i} inside synthetic CSR.`,
+    }));
+
+    const synthPlan = buildToolsTranslationPlan(
+      {
+        extensions: [
+          {
+            ...baseUdb.extensions[0],
+            name: "ExtAlpha",
+            long_name: "Alpha Tiny Extension",
+            description: "Tiny extension alpha.",
+          },
+          {
+            ...baseUdb.extensions[0],
+            name: "ExtBeta",
+            long_name: "Beta Tiny Extension",
+            description: "Tiny extension beta.",
+          },
+          {
+            ...baseUdb.extensions[0],
+            name: "ExtBig",
+            long_name: "Large Extension",
+            description: "Large extension with many instructions and an oversized CSR.",
+          },
+        ],
+        instructions: synthInsts,
+        instDetails: synthInstDetails,
+        csrs: [
+          {
+            ...baseUdb.csrs[0],
+            id: "bigcsr",
+            name: "bigcsr",
+            long_name: "Large Control Status Register",
+            exts: ["ExtBig"],
+          },
+        ],
+        csrDetails: {
+          bigcsr: {
+            id: "bigcsr",
+            name: "bigcsr",
+            description: "Top-level description of bigcsr.",
+            fields: hugeCsrFields,
+          },
+        },
+        profiles: [],
+        trapCauses: [],
+        params: [],
+      },
+      baseDebug,
+    );
+
+    // Unrelated tiny extensions never merge together
+    expect(synthPlan.chapters.some((c) => c.id === "udb-ext-ExtAlpha")).toBe(true);
+    expect(synthPlan.chapters.some((c) => c.id === "udb-ext-ExtBeta")).toBe(true);
+
+    // Big extension splits cleanly into overview, instruction pages, and oversized CSR pages
+    const extBigInstChaps = synthPlan.chapters.filter((c) => c.id.startsWith("udb-ext-ExtBig-inst"));
+    expect(extBigInstChaps.length).toBeGreaterThanOrEqual(3);
+    const extHeadingId = computeUnitId("heading", "Large Extension");
+    for (const ch of extBigInstChaps) {
+      expect(ch.sections[0]?.heading_unit_id).toBe(extHeadingId);
+    }
+
+    const bigCsrChaps = synthPlan.chapters.filter((c) => c.id.startsWith("udb-csr-bigcsr"));
+    expect(bigCsrChaps.length).toBeGreaterThanOrEqual(2);
+    const csrHeadingId = computeUnitId("heading", "Large Control Status Register");
+    for (const ch of bigCsrChaps) {
+      expect(ch.sections[0]?.heading_unit_id).toBe(csrHeadingId);
+    }
+
+    // Check invariant across both synthetic and full fixture plans: <= 24 unique units & 1 LLM group per chapter
+    for (const plan of [synthPlan, buildToolsTranslationPlan(baseUdb, baseDebug)]) {
+      for (const ch of plan.chapters) {
+        const seen = new Set<string>();
+        const refs = [];
+        for (const s of ch.sections) {
+          if (s.heading_unit_id && !seen.has(s.heading_unit_id)) {
+            seen.add(s.heading_unit_id);
+            refs.push({ unit_id: s.heading_unit_id });
+          }
+          for (const b of s.blocks) {
+            if (!seen.has(b.unit_id)) {
+              seen.add(b.unit_id);
+              refs.push(b);
+            }
+          }
+        }
+        expect(refs.length).toBeLessThanOrEqual(24);
+        const groups = planChapterGroups(
+          ch,
+          refs,
+          (id) => {
+            const u = plan.units.get(id);
+            return u ? { en: u.en, translatable: u.translatable, pending: true } : undefined;
+          },
+          12_000,
+        );
+        expect(groups).toHaveLength(1);
+      }
+    }
+  });
+
+  it("translates UDB & Debug units through runSyncStep -> validate -> buildSiteData and incrementally syncs UDB edits", async () => {
+    const work = makeTempDir("tools-e2e-work-");
+    const outDir = makeTempDir("tools-e2e-out-");
+    const cfg = resolveAppConfig(
+      {},
+      {
+        repoRoot: MONOREPO_ROOT,
+        callerCwd: MONOREPO_ROOT,
+        env: {
+          UPSTREAM_REPO: "fixture",
+          DATA_REMOTE: "template",
+          WORK_DIR: work,
+          UDB_SOURCE: "fixture",
+          DEBUG_SPEC_SOURCE: "fixture",
+          AI_PROVIDER: "mock",
+        },
+        applyToProcessEnv: false,
+        ignoreDotEnvFiles: true,
+      },
+    );
+    const { upstream } = await runWorkspace(cfg, () => {});
+
+    const syncRes = await runSyncStep(cfg, upstream, () => {});
+    expect(syncRes.processedCommits).toBeGreaterThan(0);
+    expect(syncRes.translatedUnits).toBeGreaterThan(0);
+    expect(syncRes.hasRemaining).toBe(false);
+
+    // Raw dataRepo tools/*.json remain strictly English-only (no *_zh or *_html)
+    const rawUdb = DataRepoUdbSnapshotSchema.parse(
+      JSON.parse(readFileSync(join(cfg.dataDir, "tools", "udb.json"), "utf8")),
+    );
+    const rawDebug = DataRepoDebugSnapshotSchema.parse(
+      JSON.parse(readFileSync(join(cfg.dataDir, "tools", "debug.json"), "utf8")),
+    );
+    for (const forbidden of ["long_name_zh", "description_zh", "note_zh", "reason_zh", "_html"]) {
+      expect(JSON.stringify(rawUdb)).not.toContain(forbidden);
+      expect(JSON.stringify(rawDebug)).not.toContain(forbidden);
+    }
+
+    const validation = await validateDataRepo(cfg.dataDir);
+    expect(validation.ok).toBe(true);
+    expect(validation.errors).toEqual([]);
+
+    await buildSiteData({
+      dataDir: cfg.dataDir,
+      outDir,
+      jobs: 2,
+      udbSource: "fixture",
+      debugSpecSource: "fixture",
+    });
+
+    const catalog = ToolsCatalogSchema.parse(
+      JSON.parse(readFileSync(join(outDir, "tools", "catalog.json"), "utf8")),
+    );
+    const instDetails = ToolsInstDetailsSchema.parse(
+      JSON.parse(readFileSync(join(outDir, "tools", "inst-details.json"), "utf8")),
+    );
+    const csrs = ToolsCsrsSchema.parse(
+      JSON.parse(readFileSync(join(outDir, "tools", "csrs.json"), "utf8")),
+    );
+    const normative = ToolsNormativeSchema.parse(
+      JSON.parse(readFileSync(join(outDir, "tools", "normative.json"), "utf8")),
+    );
+
+    const extWithDesc = catalog.extensions.find((e) => e.description);
+    expect(extWithDesc?.long_name_zh).toContain("[ZH]");
+    expect(extWithDesc?.description_zh).toContain("[ZH]");
+    const instWithDesc = Object.values(instDetails.instructions).find((i) => i.description);
+    expect(instWithDesc?.description_zh).toContain("[ZH]");
+    const csrWithDesc = Object.values(csrs.csrs).find((c) => c.description);
+    expect(csrWithDesc?.description_zh).toContain("[ZH]");
+    const paramWithDesc = normative.params.find((p) => p.description);
+    expect(paramWithDesc?.description_zh).toContain("[ZH]");
+    const extWithIdl = catalog.extensions.find((e) => JSON.stringify(e.requirements ?? "").includes('"idl"'));
+    if (extWithIdl?.requirements) {
+      expect(JSON.stringify(extWithIdl.requirements)).toContain("reason_zh");
+    }
+
+    // Meta shards carry udb:... / debug:... origin_hint for tools-only units
+    const metaDir = join(outDir, "meta");
+    const allMetaEntries = readdirSync(metaDir)
+      .filter((f) => f.endsWith(".json"))
+      .flatMap((f) => Object.values(UnitMetaShardSchema.parse(JSON.parse(readFileSync(join(metaDir, f), "utf8")))));
+    expect(allMetaEntries.some((m) => m.origin_hint?.startsWith("udb:"))).toBe(true);
+    expect(allMetaEntries.some((m) => m.origin_hint?.startsWith("debug:"))).toBe(true);
+
+    // Mutate one description in <dataDir>/tools/udb.json (manual git commits unchanged):
+    // incremental runSync translates only the 1 new unit, and re-running translates 0.
+    const udbPath = join(cfg.dataDir, "tools", "udb.json");
+    const metaPath = join(cfg.dataDir, "tools", "meta.json");
+    const mutatedUdb = {
+      ...rawUdb,
+      params: rawUdb.params.map((p, idx) =>
+        idx === 0 ? { ...p, description: "Unique mutated parameter description for incremental test." } : p,
+      ),
+    };
+    const serializedUdb = serializeCanonicalToolsJson(mutatedUdb);
+    writeFileSync(udbPath, serializedUdb, "utf8");
+    const metaJson = DataRepoToolsMetaSchema.parse(JSON.parse(readFileSync(metaPath, "utf8")));
+    writeFileSync(
+      metaPath,
+      serializeCanonicalToolsJson({
+        ...metaJson,
+        udb: { ...metaJson.udb, content_sha256: sha256HexString(serializedUdb) },
+      }),
+      "utf8",
+    );
+    expect(loadToolsSnapshotFromDataDir(cfg.dataDir)).not.toBeNull();
+
+    const incremental = await runSync({
+      upstreamUrlOrPath: upstream,
+      dataDir: cfg.dataDir,
+      provider: "mock",
+      commitChanges: false,
+      log: () => {},
+    });
+    expect(incremental.processedCommits).toBe(0);
+    expect(incremental.translatedUnits).toBe(1);
+    expect(incremental.hasRemaining).toBe(false);
+
+    const idempotent = await runSync({
+      upstreamUrlOrPath: upstream,
+      dataDir: cfg.dataDir,
+      provider: "mock",
+      commitChanges: false,
+      log: () => {},
+    });
+    expect(idempotent.processedCommits).toBe(0);
+    expect(idempotent.translatedUnits).toBe(0);
+    expect(idempotent.hasRemaining).toBe(false);
+  }, 15_000);
 });

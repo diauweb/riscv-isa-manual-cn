@@ -37,7 +37,7 @@ const commonArgs = {
   model: { type: "string", description: "AI model ID override" },
   "base-url": { type: "string", description: "AI provider base URL override" },
   "reasoning-effort": { type: "string", description: "Reasoning effort level" },
-  "llm-concurrency": { type: "string", description: "Concurrent chapter translation calls" },
+  "llm-concurrency": { type: "string", description: "Concurrent translation groups across and within chapters" },
   "max-input-tokens": { type: "string", description: "Soft input token budget per request" },
   "max-output-tokens": { type: "string", description: "Soft output token budget per pass" },
   "data-repo-url": { type: "string", description: "Public data repository URL" },

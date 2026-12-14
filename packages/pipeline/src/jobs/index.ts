@@ -1,6 +1,12 @@
 import { appendFileSync, existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import {
+  ToolsCatalogSchema,
+  ToolsCsrsSchema,
+  ToolsInstDetailsSchema,
+  ToolsNormativeSchema,
+} from "@riscv-cn/schema";
 import { buildSiteData, type BuildSiteResult } from "../build-site/index.ts";
 import { INITIAL_ENV, isCiEnv, type AppConfig } from "../config.ts";
 import { CONFIG_ENV_KEYS } from "../env-keys.ts";
@@ -92,6 +98,15 @@ export async function runSyncStep(
   upstream: string,
   log?: Logger,
 ): Promise<RunSyncStepResult> {
+  const toolsResult = await syncToolsDataRepo({
+    dataDir: cfg.dataDir,
+    workDir: cfg.workDir,
+    udbSource: cfg.udbSource,
+    debugSpecSource: cfg.debugSpecSource,
+    commitChanges: cfg.syncCommit,
+    skipCiIfUntranslated: true,
+    ...(log ? { log } : {}),
+  });
   const syncResult = await runSync({
     upstreamUrlOrPath: upstream,
     dataDir: cfg.dataDir,
@@ -102,21 +117,13 @@ export async function runSyncStep(
     model: cfg.aiModel,
     baseUrl: cfg.aiBaseUrl,
     reasoningEffort: cfg.aiReasoningEffort,
+    review: cfg.aiReview,
     llmConcurrency: cfg.aiConcurrency,
     maxInputTokens: cfg.aiMaxInputTokens,
     maxOutputTokens: cfg.aiMaxOutputTokens,
     commitChanges: cfg.syncCommit,
     failFast: cfg.syncFailFast,
     jobs: cfg.jobs,
-    ...(log ? { log } : {}),
-  });
-  const toolsResult = await syncToolsDataRepo({
-    dataDir: cfg.dataDir,
-    workDir: cfg.workDir,
-    udbSource: cfg.udbSource,
-    debugSpecSource: cfg.debugSpecSource,
-    commitChanges: cfg.syncCommit,
-    skipCi: syncResult.hasRemaining,
     ...(log ? { log } : {}),
   });
   return toolsResult.updated ? { ...syncResult, toolsUpdated: true } : syncResult;
@@ -261,6 +268,8 @@ export async function runSyncJob(
   // Emit before publishing so the workflow sees them even if the push fails.
   emitOutput("has_remaining", syncResult?.hasRemaining ? "true" : "false");
   emitOutput("made_progress", madeProgress ? "true" : "false");
+  const review = syncResult?.review;
+  emitOutput("review_needs_attention", review && review.blocked + review.unavailable > 0 ? "true" : "false");
 
   let publish: PublishResult | null = null;
   if (!validation?.ok) {
@@ -288,6 +297,13 @@ export async function runSyncJob(
       `| Validation | ${validation?.ok ? "passed" : "failed"} |`,
       `| Published | ${publish?.pushed ? `pushed (${publish.pending.length} commit(s))` : publish?.reason ?? "skipped"} |`,
       `| Remaining work | ${syncResult?.hasRemaining ? "yes" : "no"} |`,
+      ...(review ? [
+        `| Review passed on first attempt | ${review.passed} |`,
+        `| Review passed after repair | ${review.repaired} |`,
+        `| Review blocked | ${review.blocked} |`,
+        `| Review unavailable | ${review.unavailable} |`,
+        `| Review deferred | ${review.deferred} |`,
+      ] : []),
     ].join("\n"),
   );
 
@@ -363,6 +379,7 @@ async function runE2E(root: string, log: Logger): Promise<void> {
     UPSTREAM_REPO: "fixture",
     DATA_REMOTE: "template",
     AI_PROVIDER: "mock",
+    AI_REVIEW_MODEL: "mock-review",
     PUBLISH: "false",
     WORK_DIR: join(tmp, "work"),
     DIST_DIR: join(tmp, "dist"),
@@ -422,6 +439,37 @@ async function runE2E(root: string, log: Logger): Promise<void> {
     const scriptTags = [...builtHtml.matchAll(/<script\b[^>]*>/gi)].map((m) => m[0]);
     if (scriptTags.length === 0 || scriptTags.some((tag) => !/^<script\s+data-cfasync="false"/i.test(tag))) {
       throw new Error(`e2e: dist/index.html has <script> without leading data-cfasync="false"`);
+    }
+
+    const builtCatalog = ToolsCatalogSchema.parse(
+      JSON.parse(readFileSync(join(tmp, "dist", "data", "tools", "catalog.json"), "utf8")),
+    );
+    const builtInstDetails = ToolsInstDetailsSchema.parse(
+      JSON.parse(readFileSync(join(tmp, "dist", "data", "tools", "inst-details.json"), "utf8")),
+    );
+    const builtCsrs = ToolsCsrsSchema.parse(
+      JSON.parse(readFileSync(join(tmp, "dist", "data", "tools", "csrs.json"), "utf8")),
+    );
+    const builtNormative = ToolsNormativeSchema.parse(
+      JSON.parse(readFileSync(join(tmp, "dist", "data", "tools", "normative.json"), "utf8")),
+    );
+    const sampleInst = builtCatalog.instructions.find(
+      (i) => i.long_name.toLowerCase() !== i.name.toLowerCase(),
+    );
+    const sampleInstDetail = sampleInst ? builtInstDetails.instructions[sampleInst.id] : undefined;
+    const sampleCsr = builtCatalog.csrs.find(
+      (c) => c.long_name.toLowerCase() !== c.name.toLowerCase(),
+    );
+    const sampleCsrDetail = sampleCsr ? builtCsrs.csrs[sampleCsr.id] : undefined;
+    const sampleParam = builtNormative.params.find((p) => p.description);
+    if (
+      !sampleInst?.long_name_zh?.startsWith("[ZH]") ||
+      !sampleInstDetail?.description_zh?.includes("[ZH]") ||
+      !sampleCsr?.long_name_zh?.startsWith("[ZH]") ||
+      !sampleCsrDetail?.description_zh?.includes("[ZH]") ||
+      !sampleParam?.description_zh?.includes("[ZH]")
+    ) {
+      throw new Error("e2e: expected built tools JSON artifacts to include translated [ZH] fields");
     }
     info("e2e: Pages artifact complete", log);
   } finally {
