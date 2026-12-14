@@ -34,7 +34,15 @@ function localCfg(work: string, env: Record<string, string> = {}): AppConfig {
     {
       repoRoot: MONOREPO_ROOT,
       callerCwd: MONOREPO_ROOT,
-      env: { UPSTREAM_REPO: "fixture", DATA_REMOTE: "template", AI_PROVIDER: "mock", WORK_DIR: work, ...env },
+      env: {
+        UPSTREAM_REPO: "fixture",
+        DATA_REMOTE: "template",
+        UDB_SOURCE: "fixture",
+        DEBUG_SPEC_SOURCE: "fixture",
+        AI_PROVIDER: "mock",
+        WORK_DIR: work,
+        ...env,
+      },
       applyToProcessEnv: false,
       ignoreDotEnvFiles: true,
     },
