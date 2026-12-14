@@ -19,15 +19,18 @@ import {
   type ToolsSourceMode,
   type UnitToml,
 } from "@riscv-cn/schema";
+import { escape as escapeHtml } from "he";
 import { TOOLS_SOURCE_FIXTURE } from "../config.ts";
 import { vlog } from "../log.ts";
 import type { HydratedSnapshot } from "../manifests/index.ts";
+import { normalizeUdbAdoc } from "./adoc.ts";
 import { createAnchorMatcher } from "./anchors.ts";
 import { parseDebugRegistersXml, type ParsedDebugRegisters } from "./debug-xml-parser.ts";
 import { resolveLocalDebugSpecSource, resolveLocalUdbSource } from "./fetch.ts";
 import { buildFixtureDebugRegisters, buildFixtureUdbSpec } from "./fixture.ts";
 import { extractNormativeRules } from "./normative.ts";
 import { parseUdbResolvedSpec, type ParsedUdbSpec } from "./udb-parser.ts";
+import { lookupToolsTranslation, translateRequirementExpr } from "./units.ts";
 
 export interface BuildToolsDataOptions {
   outDir: string;
@@ -215,7 +218,7 @@ export async function buildToolsData(options: BuildToolsDataOptions): Promise<Bu
   });
 
   const csrs = mergedCsrs.map((csr) => {
-    const anchor = matcher.matchCsr(csr.name, csr.kind);
+    const anchor = matcher.matchCsr(csr.name, csr.kind, csr.exts);
     return anchor ? { ...csr, manual_anchor: anchor } : csr;
   });
 
@@ -245,6 +248,184 @@ export async function buildToolsData(options: BuildToolsDataOptions): Promise<Bu
   const debugRegCount = csrs.filter((c) => c.kind !== "csr").length;
   const regularCsrCount = csrs.length - debugRegCount;
 
+  // Compile the upstream AsciiDoc with the manual's cached renderer. Keep the
+  // original strings for search and export and avoid duplicating plain prose.
+  function renderDescription(source?: string) {
+    const text = source?.replace(/\s*(?:--\s*)?TODO\s*$/i, "").trim();
+    if (!text) return undefined;
+    const normalized = normalizeUdbAdoc(text);
+    if (!normalized) return undefined;
+    const html = options.getRenderedHtml(normalized, "paragraph");
+    const xmlEscaped = text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+    return html === `<div class="paragraph">\n<p>${text}</p>\n</div>` ||
+      html === `<div class="paragraph">\n<p>${xmlEscaped}</p>\n</div>` ||
+      html === `<div class="paragraph">\n<p>${escapeHtml(text)}</p>\n</div>`
+      ? undefined
+      : html;
+  }
+
+  const enrichedInstructions = instructions.map((inst) => {
+    const longNameZh = lookupToolsTranslation(options.unitMap, inst.long_name, "heading", inst.name);
+    const definedBy = translateRequirementExpr(inst.defined_by, options.unitMap);
+    return {
+      ...inst,
+      ...(longNameZh ? { long_name_zh: longNameZh } : {}),
+      ...(definedBy ? { defined_by: definedBy } : {}),
+    };
+  });
+
+  const enrichedInstDetails: ToolsInstDetails["instructions"] = {};
+  for (const [id, detail] of Object.entries(udbSpec.instDetails)) {
+    const descriptionZh = lookupToolsTranslation(options.unitMap, detail.description, "paragraph");
+    const descriptionHtml = renderDescription(detail.description);
+    const descriptionZhHtml = renderDescription(descriptionZh);
+    enrichedInstDetails[id] = {
+      ...detail,
+      ...(descriptionZh ? { description_zh: descriptionZh } : {}),
+      ...(descriptionHtml ? { description_html: descriptionHtml } : {}),
+      ...(descriptionZhHtml ? { description_zh_html: descriptionZhHtml } : {}),
+    };
+  }
+
+  const enrichedCsrs = csrs.map((csr) => {
+    const longNameZh = lookupToolsTranslation(options.unitMap, csr.long_name, "heading", csr.name);
+    const definedBy = translateRequirementExpr(csr.defined_by, options.unitMap);
+    return {
+      ...csr,
+      ...(longNameZh ? { long_name_zh: longNameZh } : {}),
+      ...(definedBy ? { defined_by: definedBy } : {}),
+    };
+  });
+
+  const enrichedCsrDetails: ToolsCsrs["csrs"] = {};
+  for (const [id, detail] of Object.entries(mergedCsrDetails)) {
+    const descriptionZh = lookupToolsTranslation(
+      options.unitMap,
+      detail.description,
+      "paragraph",
+      detail.name,
+    );
+    const descriptionHtml = renderDescription(detail.description);
+    const descriptionZhHtml = renderDescription(descriptionZh);
+    enrichedCsrDetails[id] = {
+      ...detail,
+      ...(descriptionZh ? { description_zh: descriptionZh } : {}),
+      ...(descriptionHtml ? { description_html: descriptionHtml } : {}),
+      ...(descriptionZhHtml ? { description_zh_html: descriptionZhHtml } : {}),
+      fields: detail.fields.map((field) => {
+        const fieldLongZh = lookupToolsTranslation(
+          options.unitMap,
+          field.long_name,
+          "heading",
+          field.name,
+        );
+        const fieldDescZh = lookupToolsTranslation(
+          options.unitMap,
+          field.description,
+          "paragraph",
+          field.name,
+        );
+        const fieldDescHtml = renderDescription(field.description);
+        const fieldDescZhHtml = renderDescription(fieldDescZh);
+        return {
+          ...field,
+          ...(fieldLongZh ? { long_name_zh: fieldLongZh } : {}),
+          ...(fieldDescZh ? { description_zh: fieldDescZh } : {}),
+          ...(fieldDescHtml ? { description_html: fieldDescHtml } : {}),
+          ...(fieldDescZhHtml ? { description_zh_html: fieldDescZhHtml } : {}),
+          ...(field.values
+            ? {
+                values: field.values.map((val) => {
+                  const valDescZh = lookupToolsTranslation(
+                    options.unitMap,
+                    val.description,
+                    "paragraph",
+                    val.name,
+                  );
+                  return {
+                    ...val,
+                    ...(valDescZh ? { description_zh: valDescZh } : {}),
+                  };
+                }),
+              }
+            : {}),
+        };
+      }),
+    };
+  }
+
+  const enrichedExtensions = extensions.map((ext) => {
+    const longNameZh = lookupToolsTranslation(options.unitMap, ext.long_name, "heading", ext.name);
+    const descriptionZh = lookupToolsTranslation(options.unitMap, ext.description, "paragraph");
+    const descriptionHtml = renderDescription(ext.description);
+    const descriptionZhHtml = renderDescription(descriptionZh);
+    const requirements = translateRequirementExpr(ext.requirements, options.unitMap);
+    return {
+      ...ext,
+      ...(longNameZh ? { long_name_zh: longNameZh } : {}),
+      ...(descriptionZh ? { description_zh: descriptionZh } : {}),
+      ...(descriptionHtml ? { description_html: descriptionHtml } : {}),
+      ...(descriptionZhHtml ? { description_zh_html: descriptionZhHtml } : {}),
+      ...(requirements ? { requirements } : {}),
+    };
+  });
+
+  const enrichedProfiles = profiles.map((prof) => {
+    const longNameZh = lookupToolsTranslation(options.unitMap, prof.long_name, "heading", prof.name);
+    return {
+      ...prof,
+      ...(longNameZh ? { long_name_zh: longNameZh } : {}),
+      extensions: prof.extensions.map((entry) => {
+        const noteZh = lookupToolsTranslation(options.unitMap, entry.note, "paragraph");
+        const noteHtml = renderDescription(entry.note);
+        const noteZhHtml = renderDescription(noteZh);
+        return {
+          ...entry,
+          ...(noteZh ? { note_zh: noteZh } : {}),
+          ...(noteHtml ? { note_html: noteHtml } : {}),
+          ...(noteZhHtml ? { note_zh_html: noteZhHtml } : {}),
+        };
+      }),
+    };
+  });
+
+  const enrichedTrapCauses = udbSpec.trapCauses.map((cause) => {
+    if (cause.label_zh !== cause.label_en) return cause;
+    const translated = lookupToolsTranslation(
+      options.unitMap,
+      cause.label_en,
+      "heading",
+      cause.name,
+    );
+    return translated ? { ...cause, label_zh: translated } : cause;
+  });
+
+  const enrichedParams = params.map((param) => {
+    const longNameZh = lookupToolsTranslation(
+      options.unitMap,
+      param.long_name,
+      "heading",
+      param.name,
+    );
+    const descriptionZh = lookupToolsTranslation(
+      options.unitMap,
+      param.description,
+      "paragraph",
+      param.name,
+    );
+    const descriptionHtml = renderDescription(param.description);
+    const descriptionZhHtml = renderDescription(descriptionZh);
+    const definedBy = translateRequirementExpr(param.defined_by, options.unitMap);
+    return {
+      ...param,
+      ...(longNameZh ? { long_name_zh: longNameZh } : {}),
+      ...(descriptionZh ? { description_zh: descriptionZh } : {}),
+      ...(descriptionHtml ? { description_html: descriptionHtml } : {}),
+      ...(descriptionZhHtml ? { description_zh_html: descriptionZhHtml } : {}),
+      ...(definedBy ? { defined_by: definedBy } : {}),
+    };
+  });
+
   const catalog: ToolsCatalog = ToolsCatalogSchema.parse({
     meta: {
       generated_at: new Date().toISOString(),
@@ -252,34 +433,34 @@ export async function buildToolsData(options: BuildToolsDataOptions): Promise<Bu
       udb_ref: udbRef,
       debug_spec_ref: debugSpecRef,
       counts: {
-        instructions: instructions.length,
+        instructions: enrichedInstructions.length,
         csrs: regularCsrCount,
         debug_regs: debugRegCount,
-        extensions: extensions.length,
-        profiles: profiles.length,
-        trap_causes: udbSpec.trapCauses.length,
+        extensions: enrichedExtensions.length,
+        profiles: enrichedProfiles.length,
+        trap_causes: enrichedTrapCauses.length,
         normative_rules: normativeRules.length,
-        params: params.length,
+        params: enrichedParams.length,
       },
     },
-    instructions,
-    csrs,
-    extensions,
-    profiles,
-    trap_causes: udbSpec.trapCauses,
+    instructions: enrichedInstructions,
+    csrs: enrichedCsrs,
+    extensions: enrichedExtensions,
+    profiles: enrichedProfiles,
+    trap_causes: enrichedTrapCauses,
   });
 
   const instDetails: ToolsInstDetails = ToolsInstDetailsSchema.parse({
-    instructions: udbSpec.instDetails,
+    instructions: enrichedInstDetails,
   });
 
   const csrsPayload: ToolsCsrs = ToolsCsrsSchema.parse({
-    csrs: mergedCsrDetails,
+    csrs: enrichedCsrDetails,
   });
 
   const normativePayload: ToolsNormative = ToolsNormativeSchema.parse({
     rules: normativeRules,
-    params,
+    params: enrichedParams,
   });
 
   const toolsDir = join(options.outDir, "tools");
@@ -307,6 +488,7 @@ export async function buildToolsData(options: BuildToolsDataOptions): Promise<Bu
   };
 }
 
+export { normalizeUdbAdoc } from "./adoc.ts";
 export { createAnchorMatcher } from "./anchors.ts";
 export { parseDebugRegistersXml } from "./debug-xml-parser.ts";
 export {
@@ -346,4 +528,16 @@ export {
   type SyncToolsDataRepoResult,
 } from "./sync-repo.ts";
 export { resolveTrapCauseZh } from "./trap-causes.ts";
+export {
+  buildToolsTranslationPlan,
+  loadToolsSnapshotFromDataDir,
+  lookupToolsTranslation,
+  normalizeToolsText,
+  resolveToolsUnitRef,
+  translateRequirementExpr,
+  type ToolsDebugSourceData,
+  type ToolsTranslationPlan,
+  type ToolsUdbSourceData,
+  type ToolsUnitKind,
+} from "./units.ts";
 export { compileBitPattern, parseUdbResolvedSpec } from "./udb-parser.ts";

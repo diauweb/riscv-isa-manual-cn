@@ -8,6 +8,7 @@ import {
   ManifestIndexSchema,
   SiteIndexSchema,
   SiteTreeSchema,
+  VOLUME_META,
   compactBlockEntry,
   type AnchorTarget,
   type BlockKind,
@@ -66,7 +67,13 @@ import {
   type ResourceResolveContext,
 } from "../resources.ts";
 import { parseUnitToml } from "../toml/index.ts";
-import { buildToolsData, type BuildToolsDataResult } from "../tools/index.ts";
+import { normalizeUdbAdoc } from "../tools/adoc.ts";
+import {
+  buildToolsData,
+  buildToolsTranslationPlan,
+  loadToolsSnapshotFromDataDir,
+  type BuildToolsDataResult,
+} from "../tools/index.ts";
 
 export interface BuildSiteOptions {
   dataDir: string;
@@ -114,10 +121,14 @@ function resolveVolumeTitles(
   vol: HydratedSnapshot["volumes"][number],
   unitMap: Map<string, UnitToml>,
 ): { titleEn: string; titleZh: string } {
+  const meta = VOLUME_META[vol.id];
   const titleUnit = vol.title_unit_id ? unitMap.get(vol.title_unit_id) : undefined;
   const titleEn = titleUnit
     ? cleanPlainHeadingTitle(titleUnit.en) || cleanPlainHeadingTitle(vol.title_en) || vol.title_en
-    : cleanPlainHeadingTitle(vol.title_en) || vol.title_en;
+    : cleanPlainHeadingTitle(vol.title_en) || vol.title_en || meta?.full_title_en;
+  if (meta) {
+    return { titleEn, titleZh: meta.full_title_zh };
+  }
   const zhRaw = getTranslatedZh(titleUnit);
   const titleZh = zhRaw ? cleanPlainHeadingTitle(zhRaw) || titleEn : titleEn;
   return { titleEn, titleZh };
@@ -413,6 +424,55 @@ export async function buildSiteData(options: BuildSiteOptions): Promise<BuildSit
   const unitMap = new Map<string, UnitToml>();
   const unitFiles = walkTomlFiles(join(options.dataDir, "units"));
   const renderCache = options.renderCache ?? new Map<string, string>();
+
+  const ratifiedBySha = new Map<string, boolean>(
+    manifestIndex.commits.map((c) => [c.sha, c.ratified_tag !== null]),
+  );
+
+  // Pick default_sha upfront: latest ratified snapshot, else latest existing snapshot.
+  let defaultSnapMeta: { sha: string; path: string } | null = null;
+  let lastSnapMeta: { sha: string; path: string } | null = null;
+  for (const s of existingSnapshotPaths) {
+    lastSnapMeta = s;
+    if (ratifiedBySha.get(s.sha)) {
+      defaultSnapMeta = s;
+    }
+  }
+  defaultSnapMeta ??= lastSnapMeta;
+  const chapterManifestCache = new Map<string, ChapterManifest>();
+  const defaultSha = defaultSnapMeta?.sha ?? manifestIndex.last_synced_sha ?? "";
+  const defaultSnap: HydratedSnapshot | null = defaultSnapMeta
+    ? readHydratedSnapshot(options.dataDir, defaultSnapMeta.sha, chapterManifestCache)
+    : null;
+
+  const snapshotUnitIds = new Set<string>();
+  const snapshotBySha = new Map<string, HydratedSnapshot>();
+  for (const { sha } of existingSnapshotPaths) {
+    const snap =
+      defaultSnap && sha === defaultSnap.sha
+        ? defaultSnap
+        : readHydratedSnapshot(options.dataDir, sha, chapterManifestCache);
+    // Keep only needed snapshots cached if few, or re-read in Pass 1/2 if many
+    if (existingSnapshotPaths.length <= 64 || sha === defaultSha) {
+      snapshotBySha.set(sha, snap);
+    }
+    for (const vol of snap.volumes) {
+      if (vol.title_unit_id) snapshotUnitIds.add(vol.title_unit_id);
+      for (const chap of vol.chapters) {
+        if (chap.title_unit_id) snapshotUnitIds.add(chap.title_unit_id);
+        for (const sec of chap.sections) {
+          if (sec.heading_unit_id) snapshotUnitIds.add(sec.heading_unit_id);
+          for (const b of sec.blocks) {
+            snapshotUnitIds.add(b.unit_id);
+          }
+        }
+      }
+    }
+  }
+
+  const toolsSnap = loadToolsSnapshotFromDataDir(options.dataDir);
+  const toolsPlan = toolsSnap ? buildToolsTranslationPlan(toolsSnap.udb, toolsSnap.debug) : null;
+
   let pool: WorkerPool | null = null;
 
   try {
@@ -453,7 +513,7 @@ export async function buildSiteData(options: BuildSiteOptions): Promise<BuildSit
       loadBar.clear();
     }
 
-    if (existingSnapshotPaths.length > 0 && jobs > 1) {
+    if ((existingSnapshotPaths.length > 0 || toolsPlan) && jobs > 1) {
       const uncachedItems: Array<{ key: string; text: string; kind: BlockKind }> = [];
       const queuedKeys = new Set<string>();
       const enqueueIfMissing = (text: string, kind: BlockKind) => {
@@ -463,11 +523,28 @@ export async function buildSiteData(options: BuildSiteOptions): Promise<BuildSit
         queuedKeys.add(key);
         uncachedItems.push({ key, text, kind });
       };
-      for (const unit of unitMap.values()) {
+      for (const unitId of snapshotUnitIds) {
+        const unit = unitMap.get(unitId);
+        if (!unit) continue;
         enqueueIfMissing(unit.en, unit.kind);
         const zhRaw = getTranslatedZh(unit);
         if (zhRaw && zhRaw !== unit.en) {
           enqueueIfMissing(zhRaw, unit.kind);
+        }
+      }
+      if (toolsPlan) {
+        const cleanToolSource = (source?: string) => {
+          const stripped = source?.replace(/\s*(?:--\s*)?TODO\s*$/i, "").trim();
+          return stripped ? normalizeUdbAdoc(stripped) : "";
+        };
+        for (const unitId of toolsPlan.units.keys()) {
+          const unit = unitMap.get(unitId);
+          if (!unit || unit.kind === "heading") continue;
+          enqueueIfMissing(cleanToolSource(unit.en), "paragraph");
+          const zhRaw = getTranslatedZh(unit);
+          if (zhRaw && zhRaw !== unit.en) {
+            enqueueIfMissing(cleanToolSource(zhRaw), "paragraph");
+          }
         }
       }
 
@@ -524,9 +601,6 @@ export async function buildSiteData(options: BuildSiteOptions): Promise<BuildSit
     ? normalizeRepoUrl(options.upstreamRepoUrl)
     : normalizeRepoUrl(inferredUpstreamUrl);
 
-  const ratifiedBySha = new Map<string, boolean>(
-    manifestIndex.commits.map((c) => [c.sha, c.ratified_tag !== null]),
-  );
   const resourceResolver = createSiteResourceResolver({
     dataDir: options.dataDir,
     outDir: options.outDir,
@@ -551,22 +625,6 @@ export async function buildSiteData(options: BuildSiteOptions): Promise<BuildSit
     }
     return html;
   };
-
-  // Pick default_sha upfront: latest ratified snapshot, else latest existing snapshot.
-  let defaultSnapMeta: { sha: string; path: string } | null = null;
-  let lastSnapMeta: { sha: string; path: string } | null = null;
-  for (const s of existingSnapshotPaths) {
-    lastSnapMeta = s;
-    if (ratifiedBySha.get(s.sha)) {
-      defaultSnapMeta = s;
-    }
-  }
-  defaultSnapMeta ??= lastSnapMeta;
-  const chapterManifestCache = new Map<string, ChapterManifest>();
-  const defaultSha = defaultSnapMeta?.sha ?? manifestIndex.last_synced_sha ?? "";
-  const defaultSnap: HydratedSnapshot | null = defaultSnapMeta
-    ? readHydratedSnapshot(options.dataDir, defaultSnapMeta.sha, chapterManifestCache)
-    : null;
 
   const bibEntries = extractBibEntriesFromUpstream(
     options.upstreamDir,
@@ -599,7 +657,9 @@ export async function buildSiteData(options: BuildSiteOptions): Promise<BuildSit
 
   // Identify dynamic units (containing images or links/xrefs) so static units are rendered once.
   const dynamicUnits = new Set<string>();
-  for (const unit of unitMap.values()) {
+  for (const unitId of snapshotUnitIds) {
+    const unit = unitMap.get(unitId);
+    if (!unit) continue;
     const enHtml = getRenderedHtml(unit.en, unit.kind);
     const zhRaw = getTranslatedZh(unit);
     const zhHtml = zhRaw ? (zhRaw === unit.en ? enHtml : getRenderedHtml(zhRaw, unit.kind)) : "";
@@ -782,16 +842,11 @@ export async function buildSiteData(options: BuildSiteOptions): Promise<BuildSit
     return cached;
   };
 
-  const snapshotBySha = new Map<string, HydratedSnapshot>();
+  const readSnap = (sha: string): HydratedSnapshot =>
+    snapshotBySha.get(sha) ?? readHydratedSnapshot(options.dataDir, sha, chapterManifestCache);
+
   for (const { sha } of existingSnapshotPaths) {
-    const snap =
-      defaultSnap && sha === defaultSnap.sha
-        ? defaultSnap
-        : readHydratedSnapshot(options.dataDir, sha, chapterManifestCache);
-    // Keep only needed snapshots cached if few, or re-read in Pass 2 if many
-    if (existingSnapshotPaths.length <= 64 || sha === defaultSha) {
-      snapshotBySha.set(sha, snap);
-    }
+    const snap = readSnap(sha);
 
     for (const vol of snap.volumes) {
       if (vol.title_unit_id && vol.title_prev_unit_id && !unitPrevId.has(vol.title_unit_id)) {
@@ -846,9 +901,6 @@ export async function buildSiteData(options: BuildSiteOptions): Promise<BuildSit
       }
     }
   }
-
-  const readSnap = (sha: string): HydratedSnapshot =>
-    snapshotBySha.get(sha) ?? readHydratedSnapshot(options.dataDir, sha, chapterManifestCache);
 
   const packByChapterKey = new Map<
     string,
@@ -1009,11 +1061,15 @@ export async function buildSiteData(options: BuildSiteOptions): Promise<BuildSit
         }
       };
 
+      const fallbackSnapshotRef = snap.ratified_tag ?? snap.sha.slice(0, 8);
       const recordAnchor = (anchorKey: string | undefined, target: AnchorTarget) => {
         if (!anchorKey) return;
-        const bucket = isDefault ? defaultAnchors : fallbackAnchors;
-        if (!bucket[anchorKey]) {
-          bucket[anchorKey] = target;
+        if (isDefault) {
+          if (!defaultAnchors[anchorKey]) {
+            defaultAnchors[anchorKey] = target;
+          }
+        } else {
+          fallbackAnchors[anchorKey] = { ...target, snapshot_ref: fallbackSnapshotRef };
         }
       };
 
@@ -1075,6 +1131,16 @@ export async function buildSiteData(options: BuildSiteOptions): Promise<BuildSit
               recordUnitUsage(b.unit_id, hint, b.prev_unit_id, b.diff_status, b.moved_from);
             }
 
+            const headingUnit = sec.heading_unit_id ? unitMap.get(sec.heading_unit_id) : undefined;
+            const headingExtras = [
+              ...new Set(
+                [
+                  ...(sec.heading_extra_anchors ?? []),
+                  ...(headingUnit ? extractExtraAnchors(headingUnit.en, sec.heading_anchor_id) : []),
+                ].filter((a) => a.length > 0 && a !== sec.id && a !== sec.heading_anchor_id),
+              ),
+            ];
+
             const secTarget: AnchorTarget = {
               volume_id: vol.id,
               chapter_id: chap.id,
@@ -1083,18 +1149,22 @@ export async function buildSiteData(options: BuildSiteOptions): Promise<BuildSit
             };
             recordAnchor(sec.id, secTarget);
             recordAnchor(sec.heading_anchor_id, secTarget);
-            if (sec.heading_extra_anchors) {
-              for (const extra of sec.heading_extra_anchors) {
-                recordAnchor(extra, secTarget);
-              }
+            for (const extra of headingExtras) {
+              recordAnchor(extra, secTarget);
             }
 
+            const blockExtrasByIndex: string[][] = [];
             for (const b of sec.blocks) {
               const u = unitMap.get(b.unit_id);
               const extras = [
-                ...(b.extra_anchors ?? []),
-                ...(u ? extractExtraAnchors(u.en, b.anchor_id) : []),
+                ...new Set(
+                  [
+                    ...(b.extra_anchors ?? []),
+                    ...(u ? extractExtraAnchors(u.en, b.anchor_id) : []),
+                  ].filter((a) => a.length > 0 && a !== b.anchor_id),
+                ),
               ];
+              blockExtrasByIndex.push(extras);
               if (b.anchor_id) {
                 recordAnchor(b.anchor_id, {
                   volume_id: vol.id,
@@ -1113,7 +1183,6 @@ export async function buildSiteData(options: BuildSiteOptions): Promise<BuildSit
               }
             }
 
-            const headingUnit = sec.heading_unit_id ? unitMap.get(sec.heading_unit_id) : undefined;
             const secTitleEn =
               (headingUnit ? cleanPlainHeadingTitle(headingUnit.en) : "") ||
               cleanPlainHeadingTitle(sec.title) ||
@@ -1123,7 +1192,6 @@ export async function buildSiteData(options: BuildSiteOptions): Promise<BuildSit
               ? cleanPlainHeadingTitle(secTitleZhRaw) || secTitleEn
               : secTitleEn;
 
-            const headingExtras = sec.heading_extra_anchors?.filter((a) => a.length > 0);
             siteSections.push({
               id: sec.id,
               level: sec.level,
@@ -1132,14 +1200,14 @@ export async function buildSiteData(options: BuildSiteOptions): Promise<BuildSit
               title_zh: secTitleZh,
               ...(sec.heading_unit_id ? { heading_unit_id: sec.heading_unit_id } : {}),
               ...(sec.heading_anchor_id ? { heading_anchor_id: sec.heading_anchor_id } : {}),
-              ...(headingExtras && headingExtras.length > 0
+              ...(headingExtras.length > 0
                 ? { heading_extra_anchors: headingExtras }
                 : {}),
-              blocks: sec.blocks.map((b) =>
+              blocks: sec.blocks.map((b, idx) =>
                 compactBlockEntry({
                   unit_id: b.unit_id,
                   anchor_id: b.anchor_id,
-                  extra_anchors: b.extra_anchors,
+                  extra_anchors: blockExtrasByIndex[idx],
                 }),
               ),
             });
@@ -1298,6 +1366,13 @@ export async function buildSiteData(options: BuildSiteOptions): Promise<BuildSit
   writeFileSync(join(options.outDir, "anchors.json"), `${JSON.stringify(mergedAnchors)}\n`, "utf8");
 
   // Write unit metadata shards (<outDir>/meta/<2-hex>.json)
+  if (toolsPlan) {
+    for (const [unitId, hint] of toolsPlan.originHints) {
+      if (!unitOriginHint.has(unitId)) {
+        unitOriginHint.set(unitId, hint);
+      }
+    }
+  }
   const allUnitIds = new Set<string>([...unitMap.keys(), ...everSeenUnitIds]);
   const shards = new Map<string, Record<string, UnitMeta>>();
 
@@ -1536,6 +1611,7 @@ export async function buildSiteData(options: BuildSiteOptions): Promise<BuildSit
     workDir: options.workDir,
     udbSource: options.udbSource,
     debugSpecSource: options.debugSpecSource,
+    // Default snapshot anchors win; non-default fallback anchors carry `snapshot_ref`.
     anchors: mergedAnchors.anchors,
     defaultSnap,
     defaultSha,

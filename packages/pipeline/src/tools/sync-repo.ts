@@ -17,16 +17,19 @@ import {
   type DataRepoUdbSnapshot,
   type ToolsCsrDetail,
   type ToolsInstDetail,
+  type ToolsRequirementExpr,
   type ToolsSourceMode,
 } from "@riscv-cn/schema";
 import { DEFAULT_DEBUG_SPEC_SOURCE, DEFAULT_UDB_SOURCE } from "../config.ts";
 import { runGit, runGitOrThrow } from "../git.ts";
 import { info, vlog, warn, type Logger } from "../log.ts";
+import { parseUnitToml, unitRelPath } from "../toml/index.ts";
 import { ensureGitIdentity } from "../workspace/index.ts";
 import { parseDebugRegistersXml, type ParsedDebugRegisters } from "./debug-xml-parser.ts";
 import { syncFetchDebugSpec, syncFetchUdb } from "./fetch.ts";
 import { buildFixtureDebugRegisters, buildFixtureUdbSpec } from "./fixture.ts";
 import { maxBitInLocation, parseUdbResolvedSpec, type ParsedUdbSpec } from "./udb-parser.ts";
+import { buildToolsTranslationPlan } from "./units.ts";
 
 export const DATA_REPO_TOOLS_LICENSE_NOTE =
   "Derived from riscv/riscv-unified-db (Apache-2.0 / CC-BY-4.0) and riscv/riscv-debug-spec (CC-BY-4.0).";
@@ -72,30 +75,79 @@ function stripManualAnchor<T extends { manual_anchor?: unknown }>(
   return rest;
 }
 
+function stripRequirementZh(expr: ToolsRequirementExpr | undefined): ToolsRequirementExpr | undefined {
+  if (!expr) return undefined;
+  switch (expr.kind) {
+    case "ext":
+    case "xlen":
+      return expr;
+    case "not":
+      return { kind: "not", item: stripRequirementZh(expr.item)! };
+    case "allOf":
+    case "anyOf":
+    case "oneOf":
+      return { kind: expr.kind, items: expr.items.map((item) => stripRequirementZh(item)!) };
+    case "idl": {
+      const { reason_zh: _ignored, ...rest } = expr;
+      return rest;
+    }
+  }
+}
+
 function normalizeCsrDetail(detail: ToolsCsrDetail): ToolsCsrDetail {
-  const fields = [...detail.fields].sort((a, b) => {
-    const aMax = maxBitInLocation(a.location_rv64 ?? a.location_rv32 ?? "0");
-    const bMax = maxBitInLocation(b.location_rv64 ?? b.location_rv32 ?? "0");
-    return bMax - aMax || cmpStr(a.name, b.name);
-  });
+  const { description_zh: _descZh, description_html: _descHtml, description_zh_html: _descZhHtml, ...detailRest } = detail;
+  const fields = [...detail.fields]
+    .map((f) => {
+      const {
+        long_name_zh: _flZh,
+        description_zh: _fdZh,
+        description_html: _fdHtml,
+        description_zh_html: _fdZhHtml,
+        values,
+        ...fieldRest
+      } = f;
+      return {
+        ...fieldRest,
+        ...(values
+          ? {
+              values: values.map(({ description_zh: _vZh, ...valRest }) => valRest),
+            }
+          : {}),
+      };
+    })
+    .sort((a, b) => {
+      const aMax = maxBitInLocation(a.location_rv64 ?? a.location_rv32 ?? "0");
+      const bMax = maxBitInLocation(b.location_rv64 ?? b.location_rv32 ?? "0");
+      return bMax - aMax || cmpStr(a.name, b.name);
+    });
   return {
-    ...detail,
+    ...detailRest,
     fields,
   };
 }
 
 export function normalizeDataRepoUdbSnapshot(spec: ParsedUdbSpec): DataRepoUdbSnapshot {
   const instructions: DataRepoUdbInst[] = spec.instructions
-    .map((inst) => stripManualAnchor(inst))
+    .map((inst) => {
+      const { long_name_zh: _lZh, defined_by, ...rest } = stripManualAnchor(inst);
+      const cleanDef = stripRequirementZh(defined_by);
+      return { ...rest, ...(cleanDef ? { defined_by: cleanDef } : {}) };
+    })
     .sort((a, b) => cmpStr(a.id, b.id));
 
   const inst_details: Record<string, ToolsInstDetail> = {};
   for (const key of Object.keys(spec.instDetails).sort(cmpStr)) {
-    inst_details[key] = spec.instDetails[key];
+    const { description_zh: _dZh, description_html: _dHtml, description_zh_html: _dZhHtml, ...rest } =
+      spec.instDetails[key];
+    inst_details[key] = rest;
   }
 
   const csrs: DataRepoCsr[] = spec.csrs
-    .map((csr) => stripManualAnchor(csr))
+    .map((csr) => {
+      const { long_name_zh: _lZh, defined_by, ...rest } = stripManualAnchor(csr);
+      const cleanDef = stripRequirementZh(defined_by);
+      return { ...rest, ...(cleanDef ? { defined_by: cleanDef } : {}) };
+    })
     .sort((a, b) => a.address - b.address || cmpStr(a.kind, b.kind) || cmpStr(a.id, b.id));
 
   const csr_details: Record<string, ToolsCsrDetail> = {};
@@ -104,14 +156,30 @@ export function normalizeDataRepoUdbSnapshot(spec: ParsedUdbSpec): DataRepoUdbSn
   }
 
   const extensions: DataRepoUdbExt[] = spec.extensions
-    .map((ext) => stripManualAnchor(ext))
+    .map((ext) => {
+      const {
+        long_name_zh: _lZh,
+        description_zh: _dZh,
+        description_html: _dHtml,
+        description_zh_html: _dZhHtml,
+        requirements,
+        ...rest
+      } = stripManualAnchor(ext);
+      const cleanReq = stripRequirementZh(requirements);
+      return { ...rest, ...(cleanReq ? { requirements: cleanReq } : {}) };
+    })
     .sort((a, b) => cmpStr(a.name, b.name));
 
   const profiles: DataRepoUdbProfile[] = spec.profiles
-    .map((prof) => ({
-      ...stripManualAnchor(prof),
-      extensions: [...prof.extensions].sort((a, b) => cmpStr(a.name, b.name)),
-    }))
+    .map((prof) => {
+      const { long_name_zh: _lZh, ...rest } = stripManualAnchor(prof);
+      return {
+        ...rest,
+        extensions: [...prof.extensions]
+          .map(({ note_zh: _nZh, note_html: _nHtml, note_zh_html: _nZhHtml, ...extRest }) => extRest)
+          .sort((a, b) => cmpStr(a.name, b.name)),
+      };
+    })
     .sort((a, b) => cmpStr(a.name, b.name));
 
   const trap_causes = [...spec.trapCauses].sort(
@@ -120,7 +188,18 @@ export function normalizeDataRepoUdbSnapshot(spec: ParsedUdbSpec): DataRepoUdbSn
   );
 
   const params: DataRepoUdbParam[] = spec.params
-    .map((param) => stripManualAnchor(param))
+    .map((param) => {
+      const {
+        long_name_zh: _lZh,
+        description_zh: _dZh,
+        description_html: _dHtml,
+        description_zh_html: _dZhHtml,
+        defined_by,
+        ...rest
+      } = stripManualAnchor(param);
+      const cleanDef = stripRequirementZh(defined_by);
+      return { ...rest, ...(cleanDef ? { defined_by: cleanDef } : {}) };
+    })
     .sort((a, b) => cmpStr(a.name, b.name));
 
   return DataRepoUdbSnapshotSchema.parse({
@@ -231,7 +310,28 @@ export interface SyncToolsDataRepoOptions {
   debugSpecSource?: string;
   commitChanges?: boolean;
   skipCi?: boolean;
+  skipCiIfUntranslated?: boolean;
   log?: Logger;
+}
+
+function hasUntranslatedToolsUnits(
+  dataDir: string,
+  udb: DataRepoUdbSnapshot,
+  debug: DataRepoDebugSnapshot,
+): boolean {
+  const plan = buildToolsTranslationPlan(udb, debug);
+  for (const unit of plan.units.values()) {
+    if (!unit.translatable) continue;
+    const p = join(dataDir, unitRelPath(unit.unit_id));
+    if (!existsSync(p)) return true;
+    try {
+      const parsed = parseUnitToml(readFileSync(p, "utf8"));
+      if (parsed.translatable && parsed.status === "untranslated") return true;
+    } catch {
+      return true;
+    }
+  }
+  return false;
 }
 
 export interface SyncToolsDataRepoResult {
@@ -475,7 +575,11 @@ export async function syncToolsDataRepo(
       ensureGitIdentity(options.dataDir);
       runGitOrThrow(["add", "--", "tools"], options.dataDir);
       if (runGit(["diff", "--cached", "--quiet", "--", "tools"], options.dataDir).exitCode !== 0) {
-        const commitMsg = options.skipCi
+        const useSkipCi =
+          options.skipCi ??
+          (options.skipCiIfUntranslated === true &&
+            hasUntranslatedToolsUnits(options.dataDir, udbSnapshot, debugSnapshot));
+        const commitMsg = useSkipCi
           ? `chore(tools): checkpoint structured ISA data (${meta.udb.ref}) [skip ci]`
           : `chore(tools): sync structured ISA data (${meta.udb.ref})`;
         runGitOrThrow(["commit", "-m", commitMsg], options.dataDir);

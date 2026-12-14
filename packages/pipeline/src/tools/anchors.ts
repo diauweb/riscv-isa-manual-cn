@@ -2,7 +2,7 @@ import type { AnchorTarget, ToolsCsrKind } from "@riscv-cn/schema";
 
 export interface AnchorMatcher {
   matchInstruction(name: string, exts: string[]): AnchorTarget | undefined;
-  matchCsr(name: string, kind: ToolsCsrKind): AnchorTarget | undefined;
+  matchCsr(name: string, kind: ToolsCsrKind, exts?: string[]): AnchorTarget | undefined;
   matchExtension(name: string): AnchorTarget | undefined;
   matchProfile(name: string): AnchorTarget | undefined;
   matchParam(name: string, exts: string[]): AnchorTarget | undefined;
@@ -92,10 +92,23 @@ export function createAnchorMatcher(anchors: Record<string, AnchorTarget>): Anch
   };
 
   const matchCsrBase = (lower: string): AnchorTarget | undefined =>
-    lookup(lower, `csr-${lower}`, `sec:${lower}`, `${lower}reg`) ??
-    normCsrPrefix.get(lower);
+    lookup(
+      lower,
+      `csr-${lower}`,
+      `${lower}-csr`,
+      `sec:${lower}`,
+      `${lower}reg`,
+      `${lower}-reg`,
+      `_${lower}`,
+    ) ??
+    normCsrPrefix.get(lower) ??
+    normUnderscorePrefix.get(lower);
 
-  const matchCsr = (name: string, kind: ToolsCsrKind): AnchorTarget | undefined => {
+  const matchCsr = (
+    name: string,
+    kind: ToolsCsrKind,
+    exts: string[] = [],
+  ): AnchorTarget | undefined => {
     const lower = name.toLowerCase();
     if (kind === "debug_dm") {
       const exact = lookup(`dm-${lower}`, lower);
@@ -105,7 +118,7 @@ export function createAnchorMatcher(anchors: Record<string, AnchorTarget>): Anch
         const indexed = lookup(`dm-${stripped}0`, `dm-${stripped}`, stripped);
         if (indexed) return indexed;
       }
-      return undefined;
+      return lookup("chap:debug", "_debug_module");
     }
 
     const exact = matchCsrBase(lower);
@@ -113,7 +126,17 @@ export function createAnchorMatcher(anchors: Record<string, AnchorTarget>): Anch
 
     const stripped = lower.replace(/\d+$/, "");
     if (stripped && stripped !== lower) {
-      return matchCsrBase(stripped);
+      const strippedHit = matchCsrBase(stripped);
+      if (strippedHit) return strippedHit;
+    }
+
+    if (kind === "debug_core") {
+      return lookup("chap:debug", "_debug_module");
+    }
+
+    for (const ext of exts) {
+      const extHit = matchExtension(ext);
+      if (extHit) return extHit;
     }
     return undefined;
   };
