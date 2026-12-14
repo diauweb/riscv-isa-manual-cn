@@ -95,6 +95,11 @@ jobs:
           AI_CONCURRENCY: ${{ vars.AI_CONCURRENCY }}
           AI_MAX_INPUT_TOKENS: ${{ vars.AI_MAX_INPUT_TOKENS }}
           AI_MAX_OUTPUT_TOKENS: ${{ vars.AI_MAX_OUTPUT_TOKENS }}
+          AI_REVIEW_MODEL: ${{ vars.AI_REVIEW_MODEL }}
+          AI_REVIEW_PROVIDER: ${{ vars.AI_REVIEW_PROVIDER }}
+          AI_REVIEW_BASE_URL: ${{ secrets.AI_REVIEW_BASE_URL || vars.AI_REVIEW_BASE_URL }}
+          AI_REVIEW_API_KEY: ${{ secrets.AI_REVIEW_API_KEY }}
+          AI_REVIEW_MAX_INPUT_TOKENS: ${{ vars.AI_REVIEW_MAX_INPUT_TOKENS }}
           # Sync budgets & target repository
           DATA_REPO: ${{ inputs.data_repo || vars.DATA_REPO }}
           BASELINE_DATE: ${{ vars.BASELINE_DATE }}
@@ -108,7 +113,7 @@ jobs:
 
       # GitHub-only glue: continue in a fresh run when the time budget ran out.
       - name: Dispatch next sync run if work remains
-        if: steps.job.outputs.has_remaining == 'true' && steps.job.outputs.pushed == 'true' && !inputs.max_batches
+        if: steps.job.outputs.has_remaining == 'true' && steps.job.outputs.pushed == 'true' && steps.job.outputs.review_needs_attention != 'true' && !inputs.max_batches
         env:
           GH_TOKEN: ${{ github.token }}
           IN_MAX_MINUTES: ${{ inputs.max_minutes }}
